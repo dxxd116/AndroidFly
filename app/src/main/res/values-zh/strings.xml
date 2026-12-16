@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="service_description">AndroidFly 可根据语音或文字指令读取屏幕上的控件、点击、输入、滚动和导航。任务运行时可随时使用悬浮控件暂停或停止。本地指令在手机上处理。在审核模式下，发送屏幕标签前先征求你的同意。启动实时控制后，AndroidFly 会将麦克风音频和所选应用的画面发送给指定的服务提供商，并自动操作该应用。你可以随时停止。</string>
+</resources>

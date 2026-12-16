@@ -1,0 +1,229 @@
+package dev.androidfly
+
+import android.accessibilityservice.AccessibilityService
+import android.annotation.SuppressLint
+import android.app.KeyguardManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.res.Configuration
+import android.os.Build
+import android.os.PowerManager
+import android.service.quicksettings.TileService
+import android.view.accessibility.AccessibilityEvent
+import dev.androidfly.driver.AndroidDriver
+import dev.androidfly.engine.Phase
+import dev.androidfly.engine.Task
+import dev.androidfly.engine.TaskRunner
+import dev.androidfly.engine.TaskState
+import dev.androidfly.live.LiveForegroundService
+import dev.androidfly.live.LiveLaunch
+import dev.androidfly.ui.FloatingControls
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+
+class FlyService : AccessibilityService() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val power by lazy { getSystemService(PowerManager::class.java) }
+    private val keyguard by lazy { getSystemService(KeyguardManager::class.java) }
+    private val available = MutableStateFlow(false)
+    internal val driver = AndroidDriver(this)
+    private val runner = TaskRunner(scope, driver, "dev.androidfly", ::unlocked)
+    private var controls: FloatingControls? = null
+    private var assisted = false
+    private val visible = MutableStateFlow(TaskState())
+    val state = visible.asStateFlow()
+    private var pendingLive: LiveLaunch? = null
+    private var live: LiveForegroundService? = null
+
+    internal fun unlocked() = power.isInteractive && !keyguard.isKeyguardLocked
+
+    private val lockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            available.value = intent.action == Intent.ACTION_USER_PRESENT && unlocked()
+            if (!available.value) stopAll("Stopped when the screen locked")
+        }
+    }
+
+    override fun onServiceConnected() {
+        if (controls != null) return
+        available.value = unlocked()
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(lockReceiver, filter, RECEIVER_NOT_EXPORTED)
+        else registerReceiver(lockReceiver, filter)
+        controls = FloatingControls(this)
+        scope.launch {
+            runner.state.collect { task ->
+                if (live == null && pendingLive == null) visible.value = task
+            }
+        }
+        fly.service.value = this
+        scope.launch {
+            var lastResult: TaskState? = null
+            combine(state, fly.preferences, fly.composing, available) { current, prefs, composing, awake ->
+                when {
+                    composing || !awake -> null
+                    current.phase == Phase.IDLE || current === lastResult -> if (prefs.pinned) TaskState() else null
+                    else -> current
+                }
+            }.collectLatest { current ->
+                controls?.render(current)
+                if (current != null && !current.phase.active && current.phase != Phase.IDLE) {
+                    lastResult = current
+                    delay(if (current.phase == Phase.FAILED || current.message.length > 16) 8500 else 3700)
+                    controls?.render(if (fly.preferences.value.pinned) TaskState() else null)
+                }
+            }
+        }
+    }
+
+    internal fun startLive(request: LiveLaunch): String? {
+        if (!unlocked() || !fly.composing.value) return "Open AndroidFly on an unlocked phone."
+        if (state.value.phase.active || live != null || pendingLive != null) return "Stop the current task first."
+        if (Build.VERSION.SDK_INT < 29) return "Live needs Android 10 or later."
+        if (fly.preferences.value.active != request.profile) return "The provider changed. Please try again."
+        runner.clear()
+        available.value = true
+        assisted = true
+        pendingLive = request
+        visible.value = TaskState(Phase.RUNNING, "Opening " + request.target.name, liveDetail = "Live · Microphone off")
+        val intent = Intent(this, LiveForegroundService::class.java).putExtra(LiveForegroundService.SESSION, request.id)
+        try {
+            startForegroundService(intent)
+        } catch (_: RuntimeException) {
+            pendingLive = null
+            visible.value = TaskState()
+            return "Android couldn’t start Live. Check microphone access and try again."
+        }
+        scope.launch {
+            delay(10_000)
+            if (pendingLive === request) stopAll("Android did not start the Live service.")
+        }
+        return null
+    }
+
+    internal fun claimLive(id: String?, host: LiveForegroundService): LiveLaunch? {
+        val request = pendingLive?.takeIf { it.id == id } ?: return null
+        pendingLive = null
+        live = host
+        return request
+    }
+
+    internal fun liveState(host: LiveForegroundService, task: TaskState) {
+        if (live === host) visible.value = task
+    }
+
+    internal fun liveEnded(host: LiveForegroundService) {
+        if (live === host) live = null
+    }
+
+    fun run(task: Task) {
+        if (live != null || pendingLive != null) stopAll("Starting another task")
+        available.value = unlocked()
+        assisted = task is Task.Assisted
+        runner.start(task, fly.preferences.value.pace)
+    }
+
+    fun onProviderChanged() {
+        if (assisted && state.value.phase.active) stopAll("Stopped when the provider changed")
+    }
+
+    fun pause() {
+        if (live != null) live?.pause() else runner.pause()
+    }
+
+    fun onOutsideTouch() {
+        if (live != null) live?.outsideTouch() else if (!runner.dispatchingGesture) runner.pause()
+    }
+
+    fun resume() {
+        if (live != null) live?.resume() else runner.resume()
+    }
+
+    private fun stopAll(reason: String) {
+        if (pendingLive != null) {
+            pendingLive = null
+            visible.value = TaskState(Phase.STOPPED, reason)
+        }
+        live?.stop(reason)
+        runner.stop(reason)
+    }
+
+    fun stop() = stopAll("Stopped")
+    fun clear() {
+        stopAll("Stopped")
+        runner.clear()
+        visible.value = TaskState()
+    }
+
+    fun approve(shown: TaskState = state.value) {
+        if (state.value !== shown) return
+        if (live != null) live?.approve(shown) else runner.approve()
+    }
+    fun continueFromEditor(reply: String? = null) {
+        val waiting = state.value
+        scope.launch {
+            fly.composing.first { !it }
+            if (state.value !== waiting) return@launch
+            if (reply == null) runner.resume() else runner.answer(reply)
+        }
+    }
+
+    fun showComposer() {
+        if (!unlocked()) return
+        pause()
+        startActivity(Intent(this, CommandActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // No event content is stored. The runner reads the active tree only during a user task.
+        if (live == null && state.value.phase.active && event?.packageName != packageName) runner.screenChanged()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        controls?.reposition()
+    }
+
+    override fun onInterrupt() = stopAll("Interrupted by Android")
+
+    override fun onDestroy() {
+        if (fly.service.value === this) fly.service.value = null
+        if (controls != null) unregisterReceiver(lockReceiver)
+        stopAll("Accessibility disconnected")
+        scope.cancel()
+        controls?.destroy()
+        controls = null
+        super.onDestroy()
+    }
+}
+
+/** A user-added Quick Settings tile opens a short-lived composer above the current app. */
+class FlyTile : TileService() {
+    // API 28–33 only have the Intent overload. All newer releases use a PendingIntent.
+    @SuppressLint("StartActivityAndCollapseDeprecated")
+    @Suppress("DEPRECATION")
+    override fun onClick() {
+        super.onClick()
+        if (isLocked) return
+        val target = if (fly.service.value == null) MainActivity::class.java else CommandActivity::class.java
+        val intent = Intent(this, target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (Build.VERSION.SDK_INT >= 34) {
+            startActivityAndCollapse(PendingIntent.getActivity(this, 1, intent, PendingIntent.FLAG_IMMUTABLE))
+        } else startActivityAndCollapse(intent)
+    }
+}

@@ -1,8 +1,10 @@
 package dev.androidfly.driver
 
+import dev.androidfly.engine.Action
 import dev.androidfly.engine.Box
 import dev.androidfly.engine.Element
 import dev.androidfly.engine.Screen
+import dev.androidfly.engine.live.LiveHold
 import dev.androidfly.engine.live.LiveOperation
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -10,6 +12,8 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -30,10 +34,43 @@ class LiveGeometryTest {
         assertFalse(currentLiveScreen(normal, normal.copy(elements = emptyList()), bounds, bounds))
         assertFalse(currentLiveScreen(normal, normal, bounds, bounds.copy(right = 899)))
         assertFalse(currentLiveScreen(normal, normal.copy(keyboardVisible = true), bounds, bounds))
+        val typing = normal.copy(keyboardVisible = true)
+        assertTrue(currentLiveScreen(typing, typing, bounds, bounds))
         val restricted = normal.copy(packageName = "com.android.systemui")
         assertFalse(currentLiveScreen(restricted, restricted, bounds, bounds))
         val password = normal.copy(elements = listOf(Element(2, emptyList(), bounds, password = true)))
         assertFalse(currentLiveScreen(password, password, bounds, bounds))
+    }
+
+    @Test fun foreignFocusHoldsTypingAndGlobalNavigationButNotAnUnobstructedTap() {
+        val phone = LiveWindowInfo(4537, 0, 0, WindowKind.APP, false, false, false, Box(0, 0, 1079, 2399))
+        val ime = LiveWindowInfo(4510, 0, 1, WindowKind.IME, false, false, false, Box(0, 1511, 1079, 2399))
+        val button = normal.elements.single()
+        val field = button.copy(editable = true, focused = true)
+        fun hold(action: Action, focused: Boolean = false, external: Boolean = true) =
+            liveActionHold(phone.copy(focused = focused), listOf(ime), external, LiveOperation.Semantic(action))
+        assertNull(hold(Action.Tap(button)))
+        assertEquals(LiveHold.FOCUS, hold(Action.Type(field, "test")))
+        assertEquals(LiveHold.FOCUS, hold(Action.Submit(field)))
+        assertNull(hold(Action.Type(field, "test"), focused = true))
+        assertEquals(LiveHold.FOCUS, hold(Action.Back, focused = true))
+        assertEquals(LiveHold.FOCUS, hold(Action.Home))
+        assertNull(hold(Action.Back, focused = true, external = false))
+        val covered = field.copy(bounds = Box(20, 1450, 800, 1512))
+        assertEquals(LiveHold.COVERED, hold(Action.Tap(covered)))
+        assertEquals(LiveHold.COVERED, hold(Action.Type(covered, "test"), focused = true))
+        assertNull(hold(Action.Tap(button.copy(bounds = Box(20, 1450, 800, 1511)))))
+    }
+
+    @Test fun gesturesAboveKeyboardAreAllowedButCrossingKeyboardOrToolbarWaits() {
+        val phone = LiveWindowInfo(1, 0, 0, WindowKind.APP, false, false, false, bounds)
+        val ime = LiveWindowInfo(2, 0, 1, WindowKind.IME, false, false, false, Box(0, 1400, 1000, 2000))
+        val bar = ime.copy(id = 3, layer = 2, kind = WindowKind.ACCESSIBILITY, bounds = Box(100, 250, 900, 400))
+        fun hold(motion: LiveOperation.Gesture) = liveActionHold(phone, listOf(ime, bar), true, motion)
+        assertNull(hold(LiveOperation.Gesture(200, 550)))
+        assertEquals(LiveHold.COVERED, hold(LiveOperation.Gesture(200, 1000, 600, 1500)))
+        assertEquals(LiveHold.COVERED, hold(LiveOperation.Gesture(400, 320)))
+        assertEquals(LiveHold.COVERED, hold(LiveOperation.Gesture(500, 1400)))
     }
 
     @Test fun bothEndpointsMustStayInsideTheAppAndSafeDisplay() {

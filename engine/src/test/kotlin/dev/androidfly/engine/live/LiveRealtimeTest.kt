@@ -7,6 +7,7 @@ import dev.androidfly.engine.Box
 import dev.androidfly.engine.Element
 import dev.androidfly.engine.Screen
 import dev.androidfly.engine.realtime.*
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.test.*
@@ -66,6 +67,110 @@ class LiveRealtimeTest {
     private val transcript = """{"type":"message","role":"assistant","content":[{"type":"output_text","text":"先去世界时钟，再点秒表。"}]}"""
     private val voice = """{"type":"message","role":"assistant","content":[{"type":"output_audio","transcript":"Done"}]}"""
     private val signal = Signaling { _, _ -> SignalResult.Answer("answer") }
+
+    @Test fun spokenActionReferencesTheCurrentAudioOnlyForTheOpenAiAdapter() = runTest {
+        val spoken = LiveObservation(input.target, "Tap the clock", input.frame, input.screen,
+            listOf("Previous step"), speechItemId = "spoken-item")
+        for (profile in listOf(RealtimeProfile(), RealtimeProfile(Provider.CUSTOM, "https://example.org/rtc", "custom"))) {
+            val peer = Peer()
+            val model = LiveRealtime(this, profile, signal, peer, false)
+            model.connect {}
+            val result = async { model.decide(spoken) }
+            runCurrent()
+            val items = peer.request.getAsJsonArray("input")
+            if (profile.provider == Provider.OPENAI) {
+                assertEquals(2, items.size())
+                assertEquals("item_reference", items.first().asJsonObject["type"].asString)
+                assertEquals("spoken-item", items.first().asJsonObject["id"].asString)
+            } else {
+                assertEquals(1, items.size())
+                assertFalse(peer.request.toString().contains("spoken-item"))
+            }
+            assertEquals("message", items.last().asJsonObject["type"].asString)
+            peer.complete(peer.id, "decision", tap)
+            assertEquals(LiveDecision.Tap(9), result.await())
+            model.close()
+        }
+    }
+
+    @Test fun shortStopRechecksOnlyTheCurrentSpeechAndNeverAsksForAnAction() = runTest {
+        val peer = Peer()
+        val model = LiveRealtime(this, RealtimeProfile(), signal, peer, false)
+        model.connect {}
+        for ((item, verdict) in listOf("a" to "OTHER", "b" to "STOP")) {
+            val result = async { model.confirmStop(item) }
+            runCurrent()
+            val ref = peer.request.getAsJsonArray("input").single().asJsonObject
+            assertEquals(item, ref["id"].asString)
+            assertEquals("item_reference", ref["type"].asString)
+            assertFalse(peer.request.has("tools"))
+            peer.complete(peer.id, "verdict-$item", transcript.replace("先去世界时钟，再点秒表。", verdict))
+            assertEquals(verdict == "STOP", result.await())
+        }
+        val slow = async { model.confirmStop("uncertain") }
+        runCurrent()
+        peer.created(peer.id, "slow")
+        advanceTimeBy(5_001)
+        assertTrue(slow.await())
+        assertEquals("response.cancel", peer.sent.last()["type"].asString)
+        model.close()
+
+        val custom = Peer()
+        val other = LiveRealtime(this, RealtimeProfile(Provider.CUSTOM, "https://example.org/rtc", "custom"),
+            signal, custom, false)
+        other.connect {}
+        assertTrue(other.confirmStop("speech"))
+        assertFalse(custom.sent.any { it["type"].asString == "response.create" })
+        other.close()
+    }
+
+    @Test fun aQueuedVideoRequestCannotBlockSpeechOrSendItsFrameAfterInterruption() = runTest {
+        val queue = ArrayDeque<Runnable>()
+        val video = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) { queue.addLast(block) }
+        }
+        val peer = Peer()
+        val model = LiveRealtime(this, RealtimeProfile(), signal, peer, false, videoContext = video)
+        val seen = mutableListOf<SpeechSignal>()
+        model.connect(seen::add)
+        model.listen(true)
+        val old = async { model.decide(input) }
+        runCurrent()
+        assertEquals(1, queue.size)
+        peer.event("""{"type":"input_audio_buffer.speech_started","item_id":"new"}""")
+        peer.event("""{"type":"input_audio_buffer.committed","item_id":"new"}""")
+        runCurrent()
+        assertEquals(listOf(SpeechSignal.Started, SpeechSignal.Committed("new")), seen)
+        val words = async { model.transcribe("new") }
+        runCurrent()
+        peer.complete(peer.id, "reply", transcript)
+        assertTrue(words.await().contains("秒表"))
+        queue.removeFirst().run()
+        runCurrent()
+        assertTrue(old.isCancelled)
+        assertEquals(1, peer.sent.count { it["type"].asString == "response.create" })
+        assertFalse(peer.sent.any { it.toString().contains("input_image") })
+        model.close()
+    }
+
+    @Test fun onlyOpenAiOptsIntoNearFieldFilteringAndStricterSpeechDetection() = runTest {
+        for (profile in listOf(RealtimeProfile(), RealtimeProfile(Provider.CUSTOM, "https://example.org/rtc", "custom"))) {
+            val peer = Peer()
+            val model = LiveRealtime(this, profile, signal, peer, false, {})
+            model.connect {}
+            val config = peer.sent.single { it["type"].asString == "session.update" }
+                .getAsJsonObject("session").getAsJsonObject("audio").getAsJsonObject("input")
+            val vad = config.getAsJsonObject("turn_detection")
+            if (profile.provider == Provider.OPENAI) {
+                assertEquals("near_field", config.getAsJsonObject("noise_reduction")["type"].asString)
+                assertEquals(0.55, vad["threshold"].asDouble, 0.001)
+            } else {
+                assertFalse(config.has("noise_reduction"))
+                assertEquals(0.45, vad["threshold"].asDouble, 0.001)
+            }
+            model.close()
+        }
+    }
 
     @Test fun oneCallReceivesSpeechImageAndAudioWithOnlySelectedProfile() = runTest {
         val peer = Peer()

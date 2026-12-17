@@ -1,6 +1,7 @@
 package dev.androidfly
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.annotation.SuppressLint
 import android.app.KeyguardManager
 import android.app.PendingIntent
@@ -14,15 +15,18 @@ import android.os.PowerManager
 import android.service.quicksettings.TileService
 import android.view.accessibility.AccessibilityEvent
 import dev.androidfly.driver.AndroidDriver
+import dev.androidfly.engine.AppInfo
 import dev.androidfly.engine.Phase
 import dev.androidfly.engine.Task
 import dev.androidfly.engine.TaskRunner
 import dev.androidfly.engine.TaskState
 import dev.androidfly.live.LiveForegroundService
 import dev.androidfly.live.LiveLaunch
+import dev.androidfly.live.checkLiveAccess
 import dev.androidfly.ui.FloatingControls
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -46,6 +50,9 @@ class FlyService : AccessibilityService() {
     val state = visible.asStateFlow()
     private var pendingLive: LiveLaunch? = null
     private var live: LiveForegroundService? = null
+    private var accessCheck: Job? = null
+    internal val checkingAccess get() = accessCheck != null
+    private var expandedChromeTree = false
 
     internal fun unlocked() = power.isInteractive && !keyguard.isKeyguardLocked
 
@@ -68,7 +75,7 @@ class FlyService : AccessibilityService() {
         controls = FloatingControls(this)
         scope.launch {
             runner.state.collect { task ->
-                if (live == null && pendingLive == null) visible.value = task
+                if (live == null && pendingLive == null && !checkingAccess) visible.value = task
             }
         }
         fly.service.value = this
@@ -89,6 +96,44 @@ class FlyService : AccessibilityService() {
                 }
             }
         }
+    }
+
+    // The default accessibility tree can flatten Chrome's native toolbar into its
+    // buttons. Request the containing views only while checking/controlling Chrome.
+    private fun chromeTree(target: AppInfo?) {
+        if (Build.VERSION.SDK_INT < 34) return
+        val include = AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+        if (target?.packageName == "com.android.chrome") {
+            val info = serviceInfo
+            if (info.flags and include == 0) {
+                info.flags = info.flags or include
+                serviceInfo = info
+                expandedChromeTree = true
+            }
+        } else if (expandedChromeTree) {
+            expandedChromeTree = false
+            serviceInfo = serviceInfo.apply { flags = flags and include.inv() }
+        }
+    }
+
+    internal fun checkAccess(target: AppInfo): String? {
+        if (!unlocked() || !fly.composing.value) return "Open AndroidFly on an unlocked phone."
+        if (state.value.phase.active || live != null || pendingLive != null) return "Stop the current task first."
+        runner.clear()
+        available.value = true
+        assisted = false
+        val check = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            chromeTree(target)
+            checkLiveAccess(target) { visible.value = it }
+        }
+        accessCheck = check
+        check.invokeOnCompletion {
+            chromeTree(null)
+            accessCheck = null
+            if (visible.value.phase.active) visible.value = TaskState()
+        }
+        check.start()
+        return null
     }
 
     internal fun startLive(request: LiveLaunch): String? {
@@ -120,6 +165,7 @@ class FlyService : AccessibilityService() {
         val request = pendingLive?.takeIf { it.id == id } ?: return null
         pendingLive = null
         live = host
+        chromeTree(request.target)
         return request
     }
 
@@ -128,10 +174,14 @@ class FlyService : AccessibilityService() {
     }
 
     internal fun liveEnded(host: LiveForegroundService) {
-        if (live === host) live = null
+        if (live === host) {
+            chromeTree(null)
+            live = null
+        }
     }
 
     fun run(task: Task) {
+        accessCheck?.cancel()
         if (live != null || pendingLive != null) stopAll("Starting another task")
         available.value = unlocked()
         assisted = task is Task.Assisted
@@ -147,6 +197,7 @@ class FlyService : AccessibilityService() {
     }
 
     fun onOutsideTouch() {
+        if (checkingAccess) return
         if (live != null) live?.outsideTouch() else if (!runner.dispatchingGesture) runner.pause()
     }
 
@@ -155,6 +206,7 @@ class FlyService : AccessibilityService() {
     }
 
     private fun stopAll(reason: String) {
+        accessCheck?.cancel()
         if (pendingLive != null) {
             pendingLive = null
             visible.value = TaskState(Phase.STOPPED, reason)
@@ -191,7 +243,7 @@ class FlyService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         // No event content is stored. The runner reads the active tree only during a user task.
-        if (live == null && state.value.phase.active && event?.packageName != packageName) runner.screenChanged()
+        if (live == null && !checkingAccess && state.value.phase.active && event?.packageName != packageName) runner.screenChanged()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -199,7 +251,11 @@ class FlyService : AccessibilityService() {
         controls?.reposition()
     }
 
-    override fun onInterrupt() = stopAll("Interrupted by Android")
+    // Android requests that accessibility feedback be interrupted. It does not
+    // mean the selected app has stopped. Live independently verifies each step.
+    override fun onInterrupt() {
+        if (live == null && pendingLive == null && !checkingAccess) runner.stop("Interrupted by Android")
+    }
 
     override fun onDestroy() {
         if (fly.service.value === this) fly.service.value = null

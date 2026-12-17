@@ -44,7 +44,7 @@ class LiveSetupTest {
         ui.setContent {
             FlyTheme {
                 LiveSetup(listOf(clock, calculator), "OpenAI · gpt-realtime-2.1", "api.openai.com", "", null,
-                    false, {}, { providerClicks++ }, { _, _, _ -> started = true })
+                    false, {}, { providerClicks++ }, onStart = { _, _, _ -> started = true })
             }
         }
 
@@ -67,13 +67,14 @@ class LiveSetupTest {
         ui.setContent {
             FlyTheme {
                 LiveSetup(listOf(calculator, clock), "Custom · voice-model", "example.test", "", null,
-                    false, {}, {}, { app, text, speak -> result = Triple(app, text, speak) })
+                    false, {}, {}, onStart = { app, text, speak -> result = Triple(app, text, speak) })
             }
         }
 
         ui.onNodeWithTag("choose-live-app").performScrollTo().performClick()
         ui.onNodeWithTag("live-app-search").performTextReplacement("com.android.deskclock")
         ui.onNodeWithTag("live-app-com.android.deskclock").assertIsDisplayed().performClick()
+        ui.onNodeWithText("Check app access").assertDoesNotExist()
         ui.runOnIdle { assertEquals(null, result) }
         ui.onNodeWithTag("live-instruction").performScrollTo().performTextReplacement("先点世界时钟，再点秒表")
         ui.onNodeWithTag("live-spoken-feedback").performScrollTo().performClick()
@@ -87,7 +88,7 @@ class LiveSetupTest {
         ui.setContent {
             FlyTheme {
                 LiveSetup(manyApps, "OpenAI · model", "api.openai.com", "", null,
-                    false, {}, {}, { app, text, speak -> result = Triple(app, text, speak) })
+                    false, {}, {}, onStart = { app, text, speak -> result = Triple(app, text, speak) })
             }
         }
 
@@ -97,13 +98,55 @@ class LiveSetupTest {
         ui.runOnIdle { assertEquals(Triple(clock, "", true), result) }
     }
 
+    @Test fun checkingAppAccessUsesTheSelectedAppWithoutStartingLive() {
+        val installed = mutableStateOf(listOf(clock, calculator))
+        val busy = mutableStateOf(false)
+        val checked = mutableListOf<AppInfo>()
+        var starts = 0
+        ui.setContent {
+            FlyTheme {
+                LiveSetup(installed.value, "OpenAI · model", "api.openai.com", "", null,
+                    busy.value, {}, {}, onCheckAccess = { checked += it }) { _, _, _ -> starts++ }
+            }
+        }
+
+        ui.onNodeWithTag("check-app-access").assertDoesNotExist()
+        ui.onNodeWithTag("choose-live-app").performScrollTo().performClick()
+        ui.onNodeWithTag("live-app-com.android.deskclock").assertIsDisplayed().performClick()
+        ui.onNodeWithText("Opens the selected app locally for 20 seconds. No microphone or screen sharing.")
+            .performScrollTo().assertIsDisplayed()
+        ui.onNodeWithTag("check-app-access").performScrollTo().performClick()
+        ui.runOnIdle {
+            assertEquals(listOf(clock), checked)
+            assertEquals(0, starts)
+        }
+
+        ui.onNodeWithTag("choose-live-app").performScrollTo().performClick()
+        ui.onNodeWithTag("live-app-com.android.calculator2").assertIsDisplayed().performClick()
+        ui.onNodeWithTag("check-app-access").performScrollTo().performClick()
+        ui.runOnIdle {
+            assertEquals(listOf(clock, calculator), checked)
+            assertEquals(0, starts)
+            busy.value = true
+        }
+        ui.onNodeWithTag("check-app-access").performScrollTo().assertIsNotEnabled()
+        ui.runOnIdle {
+            assertEquals(listOf(clock, calculator), checked)
+            assertEquals(0, starts)
+            busy.value = false
+            installed.value = listOf(clock)
+        }
+        ui.onNodeWithTag("check-app-access").assertDoesNotExist()
+        ui.onNodeWithTag("start-live").performScrollTo().assertIsNotEnabled()
+    }
+
     @Test fun instructionLimitAndAppRemovalKeepTheActionSafe() {
         val installed = mutableStateOf(listOf(clock))
         val longInstruction = "a".repeat(MAX_INSTRUCTION_LENGTH)
         ui.setContent {
             FlyTheme {
                 LiveSetup(installed.value, "OpenAI · model", "api.openai.com", "$longInstruction!", "Connection unavailable",
-                    false, {}, {}, { _, _, _ -> error("The removed app cannot start") })
+                    false, {}, {}, onStart = { _, _, _ -> error("The removed app cannot start") })
             }
         }
 
@@ -125,7 +168,7 @@ class LiveSetupTest {
                 FlyTheme {
                     Box(Modifier.width(280.dp)) {
                         LiveSetup(listOf(clock), "OpenAI · a-long-model-name", "api.openai.com", "", null,
-                            true, { back = true }, {}, { _, _, _ -> error("Starting is disabled") })
+                            true, { back = true }, {}, onStart = { _, _, _ -> error("Starting is disabled") })
                     }
                 }
             }

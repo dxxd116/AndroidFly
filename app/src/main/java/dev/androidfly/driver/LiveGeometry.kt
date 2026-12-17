@@ -1,7 +1,9 @@
 package dev.androidfly.driver
 
+import dev.androidfly.engine.Action
 import dev.androidfly.engine.Box
 import dev.androidfly.engine.Screen
+import dev.androidfly.engine.live.LiveHold
 import dev.androidfly.engine.live.LiveOperation
 import dev.androidfly.engine.restricted
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -10,7 +12,41 @@ import kotlin.coroutines.resume
 /** The observation and the app-window bounds must still be exactly the ones used to plan. */
 internal fun currentLiveScreen(expected: Screen, current: Screen, expectedBounds: Box, currentBounds: Box): Boolean =
     sameWindow(expected, current) && expected == current && expectedBounds == currentBounds &&
-        !current.keyboardVisible && !current.restricted()
+        !current.restricted()
+
+/** A node action is addressed directly to the selected app, unlike a raw gesture.
+ * Only our own non-focusable toolbar is absent from Android's window screenshot.
+ */
+internal fun coveredNode(bounds: Box, above: List<LiveWindowInfo>) = above.any {
+    val other = it.bounds
+    it.kind != WindowKind.ACCESSIBILITY && bounds.left < other.right && bounds.right > other.left &&
+        bounds.top < other.bottom && bounds.bottom > other.top
+}
+
+internal fun liveActionHold(
+    phone: LiveWindowInfo, above: List<LiveWindowInfo>, externalFocus: Boolean, operation: LiveOperation,
+): LiveHold? {
+    val covered = when (operation) {
+        is LiveOperation.Gesture -> above.any { segmentTouchesBox(operation, it.bounds) }
+        is LiveOperation.Semantic -> when (val action = operation.action) {
+            is Action.Type -> {
+                if (!phone.focused) return LiveHold.FOCUS
+                coveredNode(action.target.bounds, above)
+            }
+            is Action.Submit -> {
+                if (!phone.focused) return LiveHold.FOCUS
+                coveredNode(action.target.bounds, above)
+            }
+            Action.Back, Action.Home -> {
+                if (externalFocus || !phone.focused) return LiveHold.FOCUS
+                false
+            }
+            is Action.Tap -> coveredNode(action.target.bounds, above)
+            else -> false
+        }
+    }
+    return if (covered) LiveHold.COVERED else null
+}
 
 /**
  * A linear gesture stays inside the window and safe display area when both endpoints do.

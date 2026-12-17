@@ -51,15 +51,24 @@ private val genericLabels = setOf(
     "按钮", "图标", "控件", "这里", "点击这里", "下一步", "完成", "是", "否", "好", "好的",
 )
 
+/** Each reason remains a restriction until a fresh screen passes the same check. */
+enum class LiveScreenRestriction(val message: String) {
+    WINDOW_CHANGED("The selected app is no longer the active window."),
+    PROTECTED_SCREEN("This screen needs your input. Please take over."),
+    PROMPT_INJECTION("On-screen text is trying to control the assistant. Please take over."),
+    VISIBLE_CREDENTIALS("This screen may show private credentials. Please take over."),
+    POSSIBLE_CREDENTIAL_PROMPT("This screen may ask for private credentials. Please take over."),
+}
+
 /** Check the scope and credential context before capturing or sending the app image. */
-fun liveScreenBlock(target: AppInfo, screen: Screen): String? {
+fun liveScreenRestriction(target: AppInfo, screen: Screen): LiveScreenRestriction? {
     if (screen.packageName != target.packageName || screen.windowId < 0) {
-        return "The selected app is no longer the active window."
+        return LiveScreenRestriction.WINDOW_CHANGED
     }
-    if (screen.restricted()) return "This screen needs your input. Please take over."
+    if (screen.restricted()) return LiveScreenRestriction.PROTECTED_SCREEN
 
     if (screen.elements.any { element -> element.labels.any { injectedInstruction.containsMatchIn(it.safetyKey()) } }) {
-        return "On-screen text is trying to control the assistant. Please take over."
+        return LiveScreenRestriction.PROMPT_INJECTION
     }
 
     // An OTP can be visible as plain text or in a custom-drawn view with no editable node.
@@ -67,17 +76,19 @@ fun liveScreenBlock(target: AppInfo, screen: Screen): String? {
             standaloneCredential.containsMatchIn(label.safetyKey()) ||
                 (credentialLabel.containsMatchIn(label.safetyKey()) && label.count(Char::isDigit) >= 4)
         } }) {
-        return "This screen may show private credentials. Please take over."
+        return LiveScreenRestriction.VISIBLE_CREDENTIALS
     }
 
     // Some apps expose a credential prompt as separate text next to an unlabeled field.
     if (screen.elements.any { it.editable } && screen.elements.any { element ->
             element.labels.any { credentialLabel.containsMatchIn(it.safetyKey()) }
         }) {
-        return "This screen may ask for private credentials. Please take over."
+        return LiveScreenRestriction.POSSIBLE_CREDENTIAL_PROMPT
     }
     return null
 }
+
+fun liveScreenBlock(target: AppInfo, screen: Screen): String? = liveScreenRestriction(target, screen)?.message
 
 /**
  * Resolve one proposed action in the selected window. Gesture coordinates use half-open

@@ -21,30 +21,55 @@ class LiveRunnerTest {
         var apply = true
         var unlocked = true
         var captureCount = 0
+        var failedCaptures = 0
         var approvals = 0
+        var connects = 0
         var closes = 0
         var ended = 0
         var interrupted = 0
         var mic = false
         var pixel = 0
+        var missing = false
+        var transientWindow = false
+        override var requiresHiddenKeyboard = false
+        var hold: LiveHold? = null
+        var holdTargetId: Int? = null
         lateinit var speech: (SpeechSignal) -> Unit
         val decisions = ArrayDeque<LiveDecision>()
         val actions = mutableListOf<Int>()
         val inputs = mutableListOf<LiveObservation>()
         val spoken = mutableListOf<String>()
+        val transcripts = mutableMapOf<String, String>()
+        val transcribedItems = mutableListOf<String>()
+        val stopConfirmations = mutableListOf<String>()
+        val observedHolds = mutableListOf<Pair<Int?, LiveHold>>()
         var state = TaskState()
         var beforeDecision: suspend (Int) -> Unit = {}
+        var beforeTranscribe: suspend (String) -> Unit = {}
         var beforeSpeak: suspend () -> Unit = {}
         var beforeCapture: (Int) -> Unit = {}
         var afterAction: ((Screen, Action.Tap) -> Screen)? = null
+        var plan: ((LiveObservation) -> LiveDecision)? = null
+        var confirmedStop = true
         val runner = LiveRunner(scope, clock, this, this, Pace.FAST, { unlocked },
             { state = it; if (it.phase == Phase.REVIEW) approvals++ }, { ended++ })
 
         fun screen(selected: Int) = Screen(clock.packageName,
             tabs.map { it.copy(tab = it.id in 1..2, selected = it.id == selected, clickable = it.id != selected) }, windowId = 7)
-        override fun observe() = current
-        override suspend fun capture(screen: Screen): LiveFrame {
+        override val windowInterrupted: Boolean get() = transientWindow
+        override fun observe(): Screen? = if (missing) null else current
+        override fun holdFor(screen: Screen, operation: LiveOperation): LiveHold? {
+            val tap = (operation as? LiveOperation.Semantic)?.action as? Action.Tap
+            val reason = hold.takeIf { holdTargetId == null || tap?.target?.id == holdTargetId }
+            if (reason != null) observedHolds += tap?.target?.id to reason
+            return reason
+        }
+        override suspend fun capture(screen: Screen): LiveFrame? {
             beforeCapture(++captureCount)
+            if (failedCaptures > 0) {
+                failedCaptures--
+                return null
+            }
             return LiveFrame(byteArrayOf(pixel.toByte()), bounds, 500, 1000, ByteArray(512) { pixel.toByte() })
         }
         override suspend fun execute(screen: Screen, frame: LiveFrame, operation: LiveOperation): Execution {
@@ -53,19 +78,33 @@ class LiveRunnerTest {
             if (apply) current = afterAction?.invoke(current, tap) ?: screen(tap.target.id)
             return Execution.Applied
         }
-        override suspend fun connect(onSpeech: (SpeechSignal) -> Unit) { speech = onSpeech }
-        override suspend fun transcribe(itemId: String) = itemId
+        override suspend fun connect(onSpeech: (SpeechSignal) -> Unit) { connects++; speech = onSpeech }
+        override suspend fun transcribe(itemId: String): String {
+            transcribedItems += itemId
+            beforeTranscribe(itemId)
+            val text = transcripts[itemId] ?: itemId
+            return if (text.contains("[inaudible]", ignoreCase = true)) "" else text
+        }
+        override suspend fun confirmStop(itemId: String): Boolean {
+            stopConfirmations += itemId
+            return confirmedStop
+        }
         override suspend fun decide(input: LiveObservation): LiveDecision {
             inputs += input
-            val plan = decisions.removeFirst()
+            val selected = plan?.invoke(input) ?: decisions.removeFirst()
             beforeDecision(inputs.size)
-            return plan
+            return selected
         }
         override fun interrupt() { interrupted++ }
         override suspend fun speak(message: String) { spoken += message; beforeSpeak() }
         override fun listen(enabled: Boolean) { mic = enabled }
         override fun close() { mic = false; closes++ }
         fun say(text: String) { speech(SpeechSignal.Started); speech(SpeechSignal.Committed(text)) }
+        fun sayItem(itemId: String, transcript: String) {
+            transcripts[itemId] = transcript
+            speech(SpeechSignal.Started)
+            speech(SpeechSignal.Committed(itemId))
+        }
     }
 
     @Test fun twoStepsUseFreshScreensAndOneSpokenTurnWithoutManualReviews() = runTest {
@@ -91,6 +130,112 @@ class LiveRunnerTest {
         assertEquals(1, f.ended)
     }
 
+    @Test fun speechItemFollowsOnlyItsOwnGoalAcrossMultipleStepsAndNoise() = runTest {
+        val f = Fixture(this)
+        f.decisions.addAll(listOf(LiveDecision.Tap(1), LiveDecision.Done("Typed done")))
+        f.runner.start("View world time")
+        advanceTimeBy(2500)
+        assertEquals(listOf(null, null), f.inputs.map { it.speechItemId })
+
+        f.decisions.addAll(listOf(LiveDecision.Tap(2), LiveDecision.Tap(1), LiveDecision.Done("Voice done")))
+        f.sayItem("voice-a", "Open the stopwatch, then return to world time")
+        advanceTimeBy(3500)
+        assertEquals(listOf("voice-a", "voice-a", "voice-a"), f.inputs.drop(2).map { it.speechItemId })
+        assertEquals(listOf(1, 2, 1), f.actions)
+
+        val priorInputs = f.inputs.size
+        for ((itemId, transcript) in listOf("noise-empty" to "", "noise-inaudible" to "[inaudible]")) {
+            f.sayItem(itemId, transcript)
+            advanceTimeBy(1000)
+            assertEquals(priorInputs, f.inputs.size)
+            assertEquals(listOf(1, 2, 1), f.actions)
+            assertTrue(f.stopConfirmations.isEmpty())
+        }
+        f.decisions += LiveDecision.Done("Next done")
+        f.sayItem("voice-b", "Describe the current screen")
+        advanceTimeBy(1500)
+        assertEquals("voice-b", f.inputs.last().speechItemId)
+        assertEquals(listOf("Typed done", "Voice done", "Next done"), f.spoken)
+        f.runner.stop()
+    }
+
+    @Test fun pausingAndResumingASpokenGoalKeepsItsOriginalSpeechItem() = runTest {
+        val f = Fixture(this)
+        f.decisions.addAll(listOf(
+            LiveDecision.Tap(1), LiveDecision.Tap(1), LiveDecision.Tap(2), LiveDecision.Done("Done"),
+        ))
+        f.runner.start("")
+        runCurrent()
+        f.sayItem("voice-original", "View world time and then the stopwatch")
+        advanceTimeBy(340)
+        assertEquals("voice-original", f.inputs.single().speechItemId)
+        f.runner.pause()
+        assertFalse(f.mic)
+        assertTrue(f.actions.isEmpty())
+        f.runner.resume()
+        advanceTimeBy(3500)
+        assertEquals(listOf(1, 2), f.actions)
+        assertTrue(f.inputs.all { it.speechItemId == "voice-original" })
+        assertEquals(listOf("Done"), f.spoken)
+        f.runner.stop()
+    }
+
+    @Test fun spokenPauseAndResumeDoNotReplaceTheOriginalGoalAudio() = runTest {
+        val f = Fixture(this)
+        f.decisions.addAll(listOf(LiveDecision.Tap(1), LiveDecision.Tap(1), LiveDecision.Done("Done")))
+        f.runner.start("")
+        runCurrent()
+        f.sayItem("voice-original", "View world time")
+        advanceTimeBy(340)
+        f.sayItem("pause-command", "等一下")
+        runCurrent()
+        assertEquals(Phase.PAUSED, f.state.phase)
+        assertTrue(f.actions.isEmpty())
+        f.sayItem("resume-command", "继续")
+        advanceTimeBy(3500)
+        assertEquals(listOf(1), f.actions)
+        assertTrue(f.inputs.all { it.speechItemId == "voice-original" })
+        assertEquals(listOf("Done"), f.spoken)
+        f.runner.stop()
+    }
+
+    @Test fun aClarificationAnswerUsesItsOwnAudioWithoutReusingThePriorItem() = runTest {
+        val f = Fixture(this)
+        f.decisions.addAll(listOf(LiveDecision.Ask("Which tab?"), LiveDecision.Tap(1), LiveDecision.Done("Done")))
+        f.runner.start("")
+        runCurrent()
+        f.sayItem("voice-question", "Open a clock tab")
+        advanceTimeBy(1200)
+        assertEquals(Phase.ASKING, f.state.phase)
+        f.sayItem("voice-answer", "World clock")
+        advanceTimeBy(3000)
+        assertEquals(listOf("voice-question", "voice-answer", "voice-answer"), f.inputs.map { it.speechItemId })
+        assertEquals("Which tab?", f.inputs[1].question)
+        assertEquals(listOf(1), f.actions)
+        assertEquals(listOf("Which tab?", "Done"), f.spoken)
+        f.runner.stop()
+    }
+
+    @Test fun noiseDuringASpokenGoalNeverReplacesTheOriginalSpeechItem() = runTest {
+        for ((itemId, transcript) in listOf("noise-empty" to "", "noise-inaudible" to "[inaudible]")) {
+            val f = Fixture(this)
+            f.plan = { if (it.history.isEmpty()) LiveDecision.Tap(1) else LiveDecision.Done("Done") }
+            f.runner.start("")
+            runCurrent()
+            f.sayItem("voice-original", "View world time")
+            advanceTimeBy(340)
+            assertEquals("voice-original", f.inputs.single().speechItemId)
+            f.sayItem(itemId, transcript)
+            advanceTimeBy(3500)
+            assertEquals(listOf(1), f.actions)
+            assertTrue(f.inputs.all { it.speechItemId == "voice-original" })
+            assertTrue(f.inputs.none { it.speechItemId == itemId })
+            assertTrue(f.stopConfirmations.isEmpty())
+            assertEquals(listOf("Done"), f.spoken)
+            f.runner.stop()
+        }
+    }
+
     @Test fun backgroundUpdatesDoNotPreventAnUnchangedNamedTabButMovingTheTabDoes() = runTest {
         for (moved in listOf(false, true)) {
             val f = Fixture(this)
@@ -105,21 +250,61 @@ class LiveRunnerTest {
                     }
                 })
             }
-            f.decisions.addAll(if (moved) List(3) { LiveDecision.Tap(1) }
-                else listOf(LiveDecision.Tap(1), LiveDecision.Tap(2), LiveDecision.Done("Done")))
+            f.plan = { input ->
+                when (input.history.size) {
+                    0 -> LiveDecision.Tap(1)
+                    1 -> LiveDecision.Tap(2)
+                    else -> LiveDecision.Done("Done")
+                }
+            }
             val request = "请查看不同地区的时间，再打开测量经过时间的界面。"
             f.runner.start(request)
             advanceTimeBy(5000)
             assertEquals(request, f.inputs.first().goal)
             if (moved) {
                 assertTrue(f.actions.isEmpty())
-                assertEquals(Phase.FAILED, f.state.phase)
-            } else {
-                assertEquals(listOf(1, 2), f.actions)
-                assertEquals(listOf("Done"), f.spoken)
+                assertTrue(f.state.phase.active)
+                assertTrue(f.inputs.size >= 3)
+                f.beforeDecision = {}
+                advanceTimeBy(5000)
             }
+            assertEquals(listOf(1, 2), f.actions)
+            assertEquals(listOf("Done"), f.spoken)
             f.runner.stop()
         }
+    }
+
+    @Test fun openingKeyboardBeforeVoiceIsNotATakeoverButTouchDuringAnActionPauses() = runTest {
+        val f = Fixture(this)
+        f.runner.start("")
+        runCurrent()
+        f.runner.outsideTouch()
+        f.current = f.current.copy(keyboardVisible = true)
+        assertTrue(f.mic)
+        assertEquals(Phase.RUNNING, f.state.phase)
+        f.decisions += LiveDecision.Tap(1)
+        f.say("Switch views")
+        advanceTimeBy(340)
+        f.runner.outsideTouch()
+        advanceTimeBy(2000)
+        assertFalse(f.mic)
+        assertEquals(Phase.PAUSED, f.state.phase)
+        assertTrue(f.actions.isEmpty())
+        f.runner.stop()
+    }
+
+    @Test fun aSlowPageGetsLocalChecksBeforeAnotherDecision() = runTest {
+        val f = Fixture(this)
+        f.decisions.addAll(List(4) { LiveDecision.Wait } + listOf(LiveDecision.Tap(1), LiveDecision.Done("Done")))
+        f.runner.start("Switch views")
+        advanceTimeBy(10_000)
+        assertTrue(f.actions.isEmpty())
+        assertTrue(f.state.phase.active)
+        assertTrue(f.captureCount > f.inputs.size)
+        advanceTimeBy(8000)
+        assertEquals(listOf(1), f.actions)
+        assertEquals(listOf("Done"), f.spoken)
+        f.runner.stop()
     }
 
     @Test fun ambiguousSpeechGoesToTheModelAndItsQuestionSurvivesTheAnswer() = runTest {
@@ -248,44 +433,74 @@ class LiveRunnerTest {
         assertEquals("改成留在秒表", f.inputs.last().goal)
         assertTrue(f.actions.isEmpty())
         assertEquals(listOf("已留在秒表"), f.spoken)
-        f.say("停止。")
+        f.say("结束实时控制")
         runCurrent()
         assertFalse(f.mic)
         assertEquals(Phase.STOPPED, f.state.phase)
     }
 
-    @Test fun aLocalOnsetFreezesThePreviewEvenBeforeServerVadArrives() = runTest {
-        val f = Fixture(this)
-        f.decisions += LiveDecision.Tap(1)
-        f.runner.start("点世界时钟")
-        advanceTimeBy(380)
-        f.runner.localSpeechStarted()
-        advanceTimeBy(1600)
-        assertTrue(f.actions.isEmpty())
-        assertEquals(Phase.PAUSED, f.state.phase)
-        f.say("停止")
-        runCurrent()
-        assertEquals(Phase.STOPPED, f.state.phase)
+    @Test fun aLocalOnsetFreezesThePreviewThenRecoversWhenServerVadNeverArrives() = runTest {
+        for (slowDecision in listOf(false, true)) {
+            val f = Fixture(this)
+            f.plan = { if (it.history.isEmpty()) LiveDecision.Tap(1) else LiveDecision.Done("Done") }
+            f.beforeDecision = { if (slowDecision && it == 1) withContext(NonCancellable) { delay(2200) } }
+            f.runner.start("点世界时钟")
+            advanceTimeBy(380)
+            f.runner.localSpeechStarted()
+            advanceTimeBy(1100)
+            assertTrue(f.actions.isEmpty())
+            advanceTimeBy(4500)
+            assertEquals(listOf(1), f.actions)
+            assertEquals(listOf("Done"), f.spoken)
+            assertEquals(1, f.connects)
+            f.runner.stop()
+        }
     }
 
-    @Test fun emptySpeechDoesNotDispatchOrAskTheModelAndTheTaskCanResume() = runTest {
+    @Test fun emptySpeechResumesTheActiveGoalWithoutTreatingNoiseAsARequest() = runTest {
         val f = Fixture(this)
-        f.decisions += LiveDecision.Tap(1)
-        f.runner.start("Show the current time in different places")
+        val original = "Show the current time in different places"
+        f.plan = { if (it.history.isEmpty()) LiveDecision.Tap(1) else LiveDecision.Done("Done") }
+        f.runner.start(original)
         advanceTimeBy(340)
         f.say("")
-        advanceTimeBy(1000)
-        assertEquals(Phase.PAUSED, f.state.phase)
+        runCurrent()
         assertTrue(f.actions.isEmpty())
-        assertEquals(1, f.inputs.size)
-        assertTrue(f.mic)
-
-        f.decisions.addAll(listOf(LiveDecision.Tap(1), LiveDecision.Done("Done")))
-        f.say("继续")
-        advanceTimeBy(2500)
+        advanceTimeBy(4000)
         assertEquals(listOf(1), f.actions)
         assertEquals(listOf("Done"), f.spoken)
+        assertTrue(f.inputs.all { it.goal == original })
+        assertTrue(f.mic)
+        assertEquals(1, f.connects)
         f.runner.stop()
+    }
+
+    @Test fun noiseAfterAnAppliedActionRetainsVerificationAndNeverRepeatsTheTap() = runTest {
+        for (serverVad in listOf(false, true)) {
+            val f = Fixture(this)
+            f.plan = { if (it.history.isEmpty()) LiveDecision.Tap(1) else LiveDecision.Done("Done") }
+            f.afterAction = { _, tap ->
+                f.missing = true
+                f.transientWindow = true
+                f.screen(tap.target.id)
+            }
+            f.runner.start("View the time in different places")
+            advanceTimeBy(900)
+            assertEquals(listOf(1), f.actions)
+            assertTrue(f.state.steps.isEmpty())
+            if (serverVad) f.say("") else f.runner.localSpeechStarted()
+            advanceTimeBy(1500)
+            assertEquals(listOf(1), f.actions)
+            assertTrue(f.state.steps.isEmpty())
+            f.missing = false
+            f.transientWindow = false
+            advanceTimeBy(4500)
+            assertEquals(listOf(1), f.actions)
+            assertEquals(1, f.inputs.last().history.size)
+            assertEquals(listOf("Done"), f.spoken)
+            assertEquals(1, f.connects)
+            f.runner.stop()
+        }
     }
 
     @Test fun providerInterpretsNaturalPauseResumeAndStopWithoutLosingTheTask() = runTest {
@@ -319,10 +534,212 @@ class LiveRunnerTest {
         f.say(stop)
         advanceTimeBy(1200)
         assertEquals(stop, f.inputs.last().goal)
+        assertTrue(f.inputs.last().allowSessionControls)
+        assertEquals(Phase.PAUSED, f.state.phase)
+        assertEquals("Possible stop · paused", f.state.message)
+        assertFalse(f.mic)
+        assertEquals(0, f.closes)
+        assertEquals(0, f.ended)
+        val inputs = f.inputs.size
+        f.runner.resume()
+        advanceTimeBy(1500)
+        assertTrue(f.mic)
+        assertEquals(inputs, f.inputs.size)
+        assertEquals(listOf(1), f.actions)
+        assertEquals(1, f.connects)
+        f.decisions += LiveDecision.Done("Ready")
+        f.say("Describe the current display")
+        advanceTimeBy(1500)
+        assertEquals("Ready", f.spoken.last())
+        assertEquals(1, f.connects)
+        f.say("Stop Live")
+        runCurrent()
         assertEquals(Phase.STOPPED, f.state.phase)
         assertFalse(f.mic)
         assertEquals(1, f.closes)
         assertEquals(1, f.ended)
+    }
+
+    @Test fun shortVoiceStopsPauseAndResumeListeningWithoutReplayingTheOldGoal() = runTest {
+        for (word in listOf("stop", "Stop!", "停止", "停止。", "cancel")) {
+            val f = Fixture(this)
+            f.decisions += LiveDecision.Tap(1)
+            f.beforeDecision = { if (it == 1) withContext(NonCancellable) { delay(2200) } }
+            f.runner.start("View the time in different places")
+            advanceTimeBy(340)
+            assertEquals(1, f.inputs.size)
+            assertFalse(f.inputs.single().allowSessionControls)
+            f.say(word)
+            runCurrent()
+            assertEquals(listOf(word), f.stopConfirmations)
+            assertEquals(word, Phase.PAUSED, f.state.phase)
+            assertEquals("Heard stop · paused", f.state.message)
+            assertFalse(f.mic)
+            assertEquals(0, f.closes)
+            assertEquals(0, f.ended)
+            f.say("继续")
+            advanceTimeBy(500)
+            assertEquals(Phase.PAUSED, f.state.phase)
+            assertFalse(f.mic)
+
+            f.runner.resume()
+            advanceTimeBy(3000)
+            assertTrue(f.mic)
+            assertTrue(f.actions.isEmpty())
+            assertEquals(1, f.inputs.size)
+            assertEquals(1, f.connects)
+            f.decisions += LiveDecision.Done("Ready")
+            f.say("Describe the current screen")
+            advanceTimeBy(1500)
+            assertEquals("Ready", f.spoken.last())
+            assertTrue(f.inputs.last().allowSessionControls)
+            assertEquals(1, f.connects)
+            f.runner.stop()
+        }
+    }
+
+    @Test fun unconfirmedShortStopClearsTheOldGoalAndWaitsForANewInstruction() = runTest {
+        for (activeGoal in listOf(false, true)) {
+            val f = Fixture(this)
+            val oldGoal = "View world time"
+            val freshGoal = "Describe the current screen"
+            f.confirmedStop = false
+            f.plan = { if (it.goal == oldGoal) LiveDecision.Tap(1) else LiveDecision.Done("Ready") }
+            f.beforeDecision = { if (activeGoal && it == 1) withContext(NonCancellable) { delay(2200) } }
+            f.runner.start(if (activeGoal) oldGoal else "")
+            if (activeGoal) advanceTimeBy(340) else runCurrent()
+            val priorInputs = f.inputs.size
+            val priorCaptures = f.captureCount
+            f.sayItem("false-stop", "stop")
+            advanceTimeBy(3000)
+            assertEquals(listOf("false-stop"), f.stopConfirmations)
+            assertTrue(f.actions.isEmpty())
+            assertEquals(priorInputs, f.inputs.size)
+            assertEquals(priorCaptures, f.captureCount)
+            assertTrue(f.state.phase.active)
+            assertTrue(f.mic)
+            assertEquals(0, f.closes)
+            assertEquals(1, f.connects)
+
+            f.sayItem("fresh-voice", freshGoal)
+            advanceTimeBy(2000)
+            assertTrue(f.actions.isEmpty())
+            assertEquals(freshGoal, f.inputs.last().goal)
+            assertEquals("fresh-voice", f.inputs.last().speechItemId)
+            assertEquals(listOf("Ready"), f.spoken)
+            assertEquals(1, f.connects)
+            f.runner.stop()
+        }
+    }
+
+    @Test fun explicitEndSessionPhrasesNeverRequireShortStopConfirmation() = runTest {
+        for (phrase in listOf("Stop Live", "end the session", "结束实时控制")) {
+            val f = Fixture(this)
+            f.confirmedStop = false
+            f.runner.start("")
+            runCurrent()
+            f.sayItem("end-item", phrase)
+            runCurrent()
+            assertTrue(f.stopConfirmations.isEmpty())
+            assertTrue(f.actions.isEmpty())
+            assertEquals(Phase.STOPPED, f.state.phase)
+            assertFalse(f.mic)
+            assertEquals(1, f.closes)
+            assertEquals(1, f.ended)
+        }
+    }
+
+    @Test fun unexpectedProviderStopOnTypedOrLaterStepStillPausesWithoutReplaying() = runTest {
+        for (afterStep in listOf(false, true)) {
+            val f = Fixture(this)
+            f.decisions.addAll(if (afterStep) listOf(LiveDecision.Tap(1), LiveDecision.Stop) else listOf(LiveDecision.Stop))
+            f.runner.start("View the time in different places")
+            advanceTimeBy(2000)
+            assertFalse(f.inputs.last().allowSessionControls)
+            assertEquals(Phase.PAUSED, f.state.phase)
+            assertEquals("Possible stop · paused", f.state.message)
+            assertFalse(f.mic)
+            assertEquals(0, f.closes)
+            val completed = if (afterStep) listOf(1) else emptyList()
+            assertEquals(completed, f.actions)
+            val inputs = f.inputs.size
+            f.runner.resume()
+            advanceTimeBy(1800)
+            assertEquals(completed, f.actions)
+            assertEquals(inputs, f.inputs.size)
+            assertTrue(f.mic)
+            assertEquals(1, f.connects)
+            f.runner.stop()
+        }
+    }
+
+    @Test fun sessionControlsAreOffForTypedAndLaterDecisionsIncludingAReplan() = runTest {
+        val f = Fixture(this)
+        f.decisions.addAll(listOf(LiveDecision.Tap(1), LiveDecision.Tap(2), LiveDecision.Done("Typed done")))
+        f.runner.start("View world time and then open the stopwatch")
+        advanceTimeBy(3000)
+        assertEquals(listOf(false, false, false), f.inputs.map { it.allowSessionControls })
+
+        f.beforeDecision = { count ->
+            if (count == 4) f.current = f.current.copy(elements = f.current.elements.map {
+                if (it.id == 1) it.copy(bounds = it.bounds.copy(left = it.bounds.left + 1)) else it
+            })
+        }
+        f.decisions.addAll(listOf(
+            LiveDecision.Tap(1), LiveDecision.Tap(1), LiveDecision.Tap(2), LiveDecision.Done("Voice done"),
+        ))
+        f.say("切换到世界时钟，然后返回秒表")
+        advanceTimeBy(6000)
+        assertEquals(listOf(true, false, false, false), f.inputs.drop(3).map { it.allowSessionControls })
+        assertEquals(listOf(1, 2, 1, 2), f.actions)
+        assertEquals(listOf("Typed done", "Voice done"), f.spoken)
+        f.runner.stop()
+    }
+
+    @Test fun shortStopDuringAReviewInvalidatesTheApprovalBeforeResuming() = runTest {
+        val f = Fixture(this)
+        f.decisions += LiveDecision.Tap(4)
+        f.runner.start("Tap delete")
+        advanceTimeBy(350)
+        assertEquals(Phase.REVIEW, f.state.phase)
+        val oldReview = f.state
+        f.say("cancel")
+        runCurrent()
+        assertEquals(Phase.PAUSED, f.state.phase)
+        assertFalse(f.mic)
+        f.runner.approve(oldReview)
+        f.runner.resume()
+        advanceTimeBy(1800)
+        assertTrue(f.actions.isEmpty())
+        assertEquals(1, f.inputs.size)
+        assertTrue(f.mic)
+        assertEquals(1, f.connects)
+        f.runner.stop()
+    }
+
+    @Test fun shortStopInterruptsSpokenFeedbackAndResumeDoesNotReplayIt() = runTest {
+        val f = Fixture(this)
+        f.decisions += LiveDecision.Done("Done")
+        f.beforeSpeak = { delay(8000) }
+        f.runner.start("Describe the current screen")
+        advanceTimeBy(500)
+        assertEquals(listOf("Done"), f.spoken)
+        val priorInterruptions = f.interrupted
+        f.say("Stop!")
+        runCurrent()
+        assertEquals(Phase.PAUSED, f.state.phase)
+        assertEquals("Heard stop · paused", f.state.message)
+        assertFalse(f.mic)
+        assertTrue(f.interrupted > priorInterruptions)
+        assertEquals(0, f.closes)
+
+        f.runner.resume()
+        advanceTimeBy(9000)
+        assertEquals(listOf("Done"), f.spoken)
+        assertEquals(1, f.inputs.size)
+        assertTrue(f.mic)
+        assertEquals(1, f.connects)
+        f.runner.stop()
     }
 
     @Test fun stoppingTheStopwatchIsAnAppActionRatherThanStoppingTheSession() = runTest {
@@ -365,7 +782,7 @@ class LiveRunnerTest {
         f.runner.stop()
     }
 
-    @Test fun voicePauseStillHearsResumeAndStopsOnVoiceDuringSpokenFeedback() = runTest {
+    @Test fun voicePauseStillHearsResumeAndEndsExplicitlyDuringSpokenFeedback() = runTest {
         val f = Fixture(this)
         f.decisions.addAll(listOf(LiveDecision.Tap(1), LiveDecision.Tap(1), LiveDecision.Done("完成")))
         f.beforeSpeak = { delay(8000) }
@@ -380,7 +797,7 @@ class LiveRunnerTest {
         advanceTimeBy(2000)
         assertEquals(listOf(1), f.actions)
         assertEquals(listOf("完成"), f.spoken)
-        f.say("Stop!")
+        f.say("Stop Live")
         runCurrent()
         assertEquals(Phase.STOPPED, f.state.phase)
         assertFalse(f.mic)
@@ -443,6 +860,471 @@ class LiveRunnerTest {
         assertEquals(Phase.FAILED, f.state.phase)
         assertTrue(f.actions.isEmpty())
         assertEquals(1, f.captureCount)
+    }
+
+    @Test fun transientMissingWindowBeforeDispatchWaitsAndExecutesOnceAfterRecovery() = runTest {
+        val f = Fixture(this)
+        f.plan = { if (it.history.isEmpty()) LiveDecision.Tap(1) else LiveDecision.Done("Done") }
+        f.beforeDecision = { if (it == 1) { f.missing = true; f.transientWindow = true } }
+        f.runner.start("View the time in different places")
+        advanceTimeBy(1800)
+        assertTrue(f.actions.isEmpty())
+        assertNotEquals(Phase.FAILED, f.state.phase)
+        assertNotEquals(Phase.STOPPED, f.state.phase)
+        assertTrue(f.mic)
+
+        f.missing = false
+        f.transientWindow = false
+        advanceTimeBy(4500)
+        assertEquals(listOf(1), f.actions)
+        assertEquals(1, f.inputs.last().history.size)
+        assertEquals(listOf("Done"), f.spoken)
+        f.runner.stop()
+    }
+
+    @Test fun committedSpeechFinishesTranscribingButWaitsForCoverToClearBeforeActing() = runTest {
+        val f = Fixture(this)
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val goal = "View world time"
+        f.beforeTranscribe = { itemId ->
+            if (itemId == "voice-covered") {
+                started.complete(Unit)
+                release.await()
+            }
+        }
+        f.decisions.addAll(listOf(LiveDecision.Tap(1), LiveDecision.Done("Done")))
+        f.runner.start("")
+        runCurrent()
+        f.sayItem("voice-covered", goal)
+        runCurrent()
+        assertTrue(started.isCompleted)
+        f.missing = true
+        f.transientWindow = true
+        f.runner.windowObscured(true)
+        assertFalse(f.mic)
+        release.complete(Unit)
+        advanceTimeBy(1500)
+        assertTrue(f.actions.isEmpty())
+        assertTrue(f.inputs.isEmpty())
+        assertEquals(0, f.captureCount)
+        assertEquals(0, f.closes)
+
+        f.missing = false
+        f.transientWindow = false
+        f.runner.windowObscured(false)
+        advanceTimeBy(4000)
+        assertEquals(listOf(1), f.actions)
+        assertEquals(listOf(goal, goal), f.inputs.map { it.goal })
+        assertEquals(listOf("voice-covered", "voice-covered"), f.inputs.map { it.speechItemId })
+        assertTrue(f.transcribedItems.all { it == "voice-covered" })
+        assertEquals(listOf("Done"), f.spoken)
+        assertEquals(1, f.connects)
+        f.runner.stop()
+    }
+
+    @Test fun speechNotCommittedBeforeARealCoverCanNeverAuthorizeAnAction() = runTest {
+        for (deliveredWhileCovered in listOf(false, true)) {
+            val f = Fixture(this)
+            f.runner.start("")
+            runCurrent()
+            f.transcripts["late-commit"] = "View world time"
+            f.speech(SpeechSignal.Started)
+            f.missing = true
+            f.transientWindow = true
+            f.runner.windowObscured(true)
+            if (deliveredWhileCovered) f.speech(SpeechSignal.Committed("late-commit"))
+            advanceTimeBy(1000)
+            assertTrue(f.actions.isEmpty())
+            assertTrue(f.inputs.isEmpty())
+            assertEquals(0, f.captureCount)
+
+            f.missing = false
+            f.transientWindow = false
+            f.runner.windowObscured(false)
+            if (!deliveredWhileCovered) f.speech(SpeechSignal.Committed("late-commit"))
+            advanceTimeBy(1500)
+            assertTrue(f.transcribedItems.isEmpty())
+            assertTrue(f.inputs.isEmpty())
+            assertTrue(f.actions.isEmpty())
+            assertTrue(f.mic)
+            assertEquals(0, f.closes)
+            f.runner.stop()
+        }
+    }
+
+    @Test fun longOverlayMutesAndResumesWithoutRepeatingTheStepOrUsingHiddenSpeech() = runTest {
+        val f = Fixture(this)
+        f.afterAction = { _, action ->
+            f.missing = true
+            f.transientWindow = true
+            f.screen(action.target.id)
+        }
+        f.decisions.addAll(listOf(LiveDecision.Tap(1), LiveDecision.Done("Done")))
+        f.runner.start("World clock")
+        advanceTimeBy(1500)
+        assertEquals(listOf(1), f.actions)
+        f.runner.windowObscured(true)
+        assertFalse(f.mic)
+        val count = f.captureCount
+        f.say("Stop Live")
+        advanceTimeBy(4500)
+        assertEquals(count, f.captureCount)
+        assertEquals(0, f.closes)
+        f.missing = false
+        f.transientWindow = false
+        f.runner.windowObscured(false)
+        advanceTimeBy(2000)
+        assertTrue(f.mic)
+        assertEquals(listOf(1), f.actions)
+        assertEquals(listOf("Done"), f.spoken)
+        assertEquals(1, f.inputs.last().history.size)
+        f.runner.stop()
+    }
+
+    @Test fun coveredPendingGoalSurvivesMoreThanFiveMinutesAndCompletesAfterRestore() = runTest {
+        val f = Fixture(this)
+        f.plan = { if (it.history.isEmpty()) LiveDecision.Tap(1) else LiveDecision.Done("Done") }
+        f.beforeDecision = { if (it == 1) { f.missing = true; f.transientWindow = true } }
+        f.runner.start("View the time in different places")
+        advanceTimeBy(350)
+        assertEquals(1, f.inputs.size)
+        assertTrue(f.actions.isEmpty())
+        f.runner.windowObscured(true)
+        assertFalse(f.mic)
+        val captures = f.captureCount
+        advanceTimeBy(6 * 60_000L)
+        assertTrue(f.state.phase.active)
+        assertEquals(0, f.closes)
+        assertEquals(0, f.ended)
+        assertTrue(f.actions.isEmpty())
+        assertEquals(captures, f.captureCount)
+
+        f.missing = false
+        f.transientWindow = false
+        f.runner.windowObscured(false)
+        advanceTimeBy(5000)
+        assertTrue(f.mic)
+        assertEquals(listOf(1), f.actions)
+        assertEquals(1, f.inputs.last().history.size)
+        assertEquals(listOf("Done"), f.spoken)
+        f.runner.stop()
+    }
+
+    @Test fun coveredListeningSurvivesInactivityAndAcceptsVoiceAfterRestore() = runTest {
+        val f = Fixture(this)
+        f.plan = { if (it.history.isEmpty()) LiveDecision.Tap(1) else LiveDecision.Done("Done") }
+        f.runner.start("")
+        runCurrent()
+        assertTrue(f.mic)
+        f.missing = true
+        f.transientWindow = true
+        f.runner.windowObscured(true)
+        assertFalse(f.mic)
+        f.say("结束实时控制")
+        advanceTimeBy(75_000)
+        assertTrue(f.state.phase.active)
+        assertEquals(0, f.closes)
+        assertEquals(0, f.captureCount)
+        assertTrue(f.inputs.isEmpty())
+
+        f.missing = false
+        f.transientWindow = false
+        f.runner.windowObscured(false)
+        runCurrent()
+        assertTrue(f.mic)
+        f.say("View the time in different places")
+        advanceTimeBy(4000)
+        assertEquals(listOf(1), f.actions)
+        assertEquals(listOf("Done"), f.spoken)
+        f.runner.stop()
+    }
+
+    @Test fun repeatedCaptureFailuresRecoverBeforeAndAfterDispatchWithoutReplay() = runTest {
+        for (failAfterDispatch in listOf(false, true)) {
+            val f = Fixture(this)
+            f.plan = { if (it.history.isEmpty()) LiveDecision.Tap(1) else LiveDecision.Done("Done") }
+            if (failAfterDispatch) {
+                f.afterAction = { _, tap ->
+                    f.failedCaptures = 5
+                    f.screen(tap.target.id)
+                }
+            } else f.failedCaptures = 5
+            f.runner.start("View the time in different places")
+            advanceTimeBy(20_000)
+            assertEquals("afterDispatch=$failAfterDispatch", listOf(1), f.actions)
+            assertTrue(f.captureCount >= 8)
+            assertEquals(0, f.failedCaptures)
+            assertEquals(1, f.inputs.last().history.size)
+            assertEquals(listOf("Done"), f.spoken)
+            f.runner.stop()
+        }
+    }
+
+    @Test fun obscuredApprovalMustUseAFreshSnapshotAfterTheTargetChanges() = runTest {
+        for (approvalMoment in listOf("none", "covered", "before")) {
+            val f = Fixture(this)
+            f.plan = { if (it.history.isEmpty()) LiveDecision.Tap(4) else LiveDecision.Done("Done") }
+            f.runner.start("Tap the requested control")
+            advanceTimeBy(350)
+            assertEquals(Phase.REVIEW, f.state.phase)
+            val oldReview = f.state
+            if (approvalMoment == "before") {
+                f.runner.approve(oldReview)
+                runCurrent()
+            }
+            f.missing = true
+            f.transientWindow = true
+            f.runner.windowObscured(true)
+            if (approvalMoment == "covered") f.runner.approve(oldReview)
+            val captures = f.captureCount
+            advanceTimeBy(75_000)
+            assertTrue(f.state.phase.active)
+            assertEquals(0, f.closes)
+            assertEquals(captures, f.captureCount)
+            assertTrue(f.actions.isEmpty())
+            assertFalse(f.mic)
+
+            f.current = f.current.copy(elements = f.current.elements.map {
+                if (it.id == 4) it.copy(labels = listOf("发送"), bounds = it.bounds.copy(left = it.bounds.left + 20)) else it
+            })
+            f.missing = false
+            f.transientWindow = false
+            f.runner.windowObscured(false)
+            advanceTimeBy(2500)
+            assertTrue(f.actions.isEmpty())
+            assertEquals(Phase.REVIEW, f.state.phase)
+            val freshReview = f.state
+            assertNotSame(oldReview, freshReview)
+            f.runner.approve(oldReview)
+            advanceTimeBy(700)
+            assertTrue(f.actions.isEmpty())
+            assertEquals(Phase.REVIEW, f.state.phase)
+
+            f.runner.approve(freshReview)
+            advanceTimeBy(3000)
+            assertEquals(listOf(4), f.actions)
+            assertEquals(listOf("Done"), f.spoken)
+            f.runner.stop()
+        }
+    }
+
+    @Test fun clearingAnObstructionCannotUndoAnExplicitPause() = runTest {
+        val f = Fixture(this)
+        f.runner.start("")
+        runCurrent()
+        f.runner.windowObscured(true)
+        f.runner.pause()
+        f.runner.windowObscured(false)
+        assertFalse(f.mic)
+        assertEquals(Phase.PAUSED, f.state.phase)
+        f.runner.resume()
+        assertTrue(f.mic)
+        f.runner.stop()
+    }
+
+    @Test fun projectionWaitsForKeyboardDismissalWithoutSharingAnyImages() = runTest {
+        val f = Fixture(this)
+        f.requiresHiddenKeyboard = true
+        f.current = f.current.copy(keyboardVisible = true)
+        f.decisions.addAll(listOf(LiveDecision.Tap(1), LiveDecision.Done("Done")))
+        f.runner.start("World clock")
+        advanceTimeBy(4000)
+        assertEquals(0, f.captureCount)
+        assertTrue(f.actions.isEmpty())
+        assertTrue(f.mic)
+        f.current = f.current.copy(keyboardVisible = false)
+        advanceTimeBy(3000)
+        assertEquals(listOf(1), f.actions)
+        assertEquals(listOf("Done"), f.spoken)
+        f.runner.stop()
+    }
+
+    @Test fun transientMissingWindowAfterDispatchVerifiesWithoutRepeatingTheAppliedAction() = runTest {
+        val f = Fixture(this)
+        f.plan = { if (it.history.isEmpty()) LiveDecision.Tap(1) else LiveDecision.Done("Done") }
+        f.afterAction = { _, tap ->
+            f.missing = true
+            f.transientWindow = true
+            f.screen(tap.target.id)
+        }
+        f.runner.start("View the time in different places")
+        advanceTimeBy(2100)
+        assertEquals(listOf(1), f.actions)
+        assertEquals(1, f.inputs.size)
+        assertTrue(f.state.steps.isEmpty())
+        assertNotEquals(Phase.FAILED, f.state.phase)
+        assertNotEquals(Phase.STOPPED, f.state.phase)
+
+        f.missing = false
+        f.transientWindow = false
+        advanceTimeBy(4500)
+        assertEquals(listOf(1), f.actions)
+        assertEquals(1, f.inputs.last().history.size)
+        assertEquals(listOf("Done"), f.spoken)
+        f.runner.stop()
+    }
+
+    @Test fun focusAndCoveredHoldsPreserveCompletedHistoryAndNeverReplayIt() = runTest {
+        for (reason in listOf(LiveHold.FOCUS, LiveHold.COVERED)) {
+            val f = Fixture(this)
+            f.hold = reason
+            f.holdTargetId = 2
+            f.plan = {
+                when (it.history.size) {
+                    0 -> LiveDecision.Tap(1)
+                    1 -> LiveDecision.Tap(2)
+                    else -> LiveDecision.Done("Done")
+                }
+            }
+            f.runner.start("First look at world time, then open the stopwatch")
+            advanceTimeBy(2200)
+            assertEquals(listOf(1), f.actions)
+            assertEquals(1, f.state.steps.size)
+            assertTrue(f.observedHolds.contains(2 to reason))
+            assertNotEquals(Phase.FAILED, f.state.phase)
+            assertNotEquals(Phase.STOPPED, f.state.phase)
+
+            f.hold = null
+            advanceTimeBy(4500)
+            assertEquals(listOf(1, 2), f.actions)
+            assertEquals(2, f.inputs.last().history.size)
+            assertEquals(listOf("Done"), f.spoken)
+            f.runner.stop()
+        }
+    }
+
+    @Test fun changedTargetAfterAReleaseRequiresAFreshApproval() = runTest {
+        val f = Fixture(this)
+        f.plan = { if (it.history.isEmpty()) LiveDecision.Tap(4) else LiveDecision.Done("Done") }
+        f.runner.start("Tap the requested control")
+        advanceTimeBy(350)
+        assertEquals(Phase.REVIEW, f.state.phase)
+        val oldReview = f.state
+        f.runner.approve(oldReview)
+        runCurrent()
+        f.hold = LiveHold.FOCUS
+        f.holdTargetId = 4
+        advanceTimeBy(1500)
+        assertTrue(f.actions.isEmpty())
+        assertTrue(f.observedHolds.contains(4 to LiveHold.FOCUS))
+
+        f.current = f.current.copy(elements = f.current.elements.map {
+            if (it.id == 4) it.copy(labels = listOf("发送"), bounds = it.bounds.copy(left = it.bounds.left + 20)) else it
+        })
+        f.hold = null
+        advanceTimeBy(2000)
+        assertEquals(Phase.REVIEW, f.state.phase)
+        val newReview = f.state
+        assertNotSame(oldReview, newReview)
+        f.runner.approve(oldReview)
+        advanceTimeBy(700)
+        assertTrue(f.actions.isEmpty())
+        assertEquals(Phase.REVIEW, f.state.phase)
+
+        f.runner.approve(newReview)
+        advanceTimeBy(3000)
+        assertEquals(listOf(4), f.actions)
+        assertEquals(listOf("Done"), f.spoken)
+        f.runner.stop()
+    }
+
+    @Test fun explicitVoiceAndManualStopDuringAHoldPreventAllLaterDispatch() = runTest {
+        for (voice in listOf(false, true)) {
+            val f = Fixture(this)
+            f.hold = LiveHold.COVERED
+            f.plan = { LiveDecision.Tap(1) }
+            f.runner.start("View the time in different places")
+            advanceTimeBy(1300)
+            assertTrue(f.observedHolds.any { it.second == LiveHold.COVERED })
+            assertTrue(f.actions.isEmpty())
+            if (voice) f.say("end the session") else f.runner.stop()
+            runCurrent()
+            assertEquals(Phase.STOPPED, f.state.phase)
+            assertFalse(f.mic)
+            f.hold = null
+            advanceTimeBy(3000)
+            assertTrue(f.actions.isEmpty())
+            assertEquals(1, f.closes)
+            assertEquals(1, f.ended)
+        }
+    }
+
+    @Test fun voiceRedirectionDuringAHoldDiscardsThePreviouslyPlannedAction() = runTest {
+        val f = Fixture(this)
+        val original = "View the time in different places"
+        val redirect = "请留在当前页面。"
+        f.hold = LiveHold.FOCUS
+        f.plan = { if (it.goal == original) LiveDecision.Tap(1) else LiveDecision.Done("Done") }
+        f.runner.start(original)
+        advanceTimeBy(1300)
+        assertTrue(f.observedHolds.any { it.second == LiveHold.FOCUS })
+        f.say(redirect)
+        advanceTimeBy(1000)
+        assertTrue(f.actions.isEmpty())
+
+        f.hold = null
+        advanceTimeBy(3500)
+        assertTrue(f.actions.isEmpty())
+        assertEquals(redirect, f.inputs.last().goal)
+        assertEquals(original, f.inputs.last().previousGoal)
+        assertEquals(listOf("Done"), f.spoken)
+        f.runner.stop()
+    }
+
+    @Test fun protectedOrDifferentWindowsStopAfterAHoldWithoutCapturingThem() = runTest {
+        for (kind in listOf("different", "permission", "password")) {
+            val f = Fixture(this)
+            f.hold = LiveHold.COVERED
+            f.plan = { LiveDecision.Tap(1) }
+            f.runner.start("View the time in different places")
+            advanceTimeBy(1300)
+            assertTrue(f.actions.isEmpty())
+            assertTrue(f.observedHolds.any { it.second == LiveHold.COVERED })
+            f.current = when (kind) {
+                "different" -> f.current.copy(packageName = "com.android.settings")
+                "permission" -> f.current.copy(packageName = "com.android.permissioncontroller")
+                else -> f.current.copy(elements = listOf(delete.copy(password = true)))
+            }
+            val priorCaptures = f.captureCount
+            f.hold = null
+            advanceTimeBy(2500)
+            assertEquals(kind, Phase.FAILED, f.state.phase)
+            assertTrue(f.actions.isEmpty())
+            assertEquals(priorCaptures, f.captureCount)
+            assertFalse(f.mic)
+        }
+    }
+
+    @Test fun missingWindowWithoutAnInterruptionSignalStopsWithoutDispatch() = runTest {
+        val f = Fixture(this)
+        f.plan = { LiveDecision.Tap(1) }
+        f.beforeDecision = { if (it == 1) { f.missing = true; f.transientWindow = false } }
+        f.runner.start("View the time in different places")
+        advanceTimeBy(2500)
+        assertEquals(Phase.FAILED, f.state.phase)
+        assertTrue(f.actions.isEmpty())
+        assertFalse(f.mic)
+    }
+
+    @Test fun protectedWindowRevealedAfterATransientNullIsNeverCaptured() = runTest {
+        val f = Fixture(this)
+        f.plan = { LiveDecision.Tap(1) }
+        f.beforeDecision = { if (it == 1) { f.missing = true; f.transientWindow = true } }
+        f.runner.start("View the time in different places")
+        advanceTimeBy(1300)
+        assertNotEquals(Phase.FAILED, f.state.phase)
+        assertTrue(f.actions.isEmpty())
+
+        f.current = f.current.copy(packageName = "com.android.permissioncontroller")
+        f.missing = false
+        f.transientWindow = false
+        val priorCaptures = f.captureCount
+        advanceTimeBy(2500)
+        assertEquals(Phase.FAILED, f.state.phase)
+        assertEquals(priorCaptures, f.captureCount)
+        assertTrue(f.actions.isEmpty())
+        assertFalse(f.mic)
     }
 
     @Test fun freshFrameInvalidatesPixelOperationAndRequiresReplanning() = runTest {

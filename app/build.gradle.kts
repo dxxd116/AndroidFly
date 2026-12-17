@@ -17,8 +17,8 @@ android {
         applicationId = "dev.androidfly"
         minSdk = 28
         targetSdk = 36
-        versionCode = 15
-        versionName = "0.3.3"
+        versionCode = 22
+        versionName = "0.3.10"
         testInstrumentationRunner = if (previewSmoke) "dev.androidfly.PreviewNativeTest"
             else "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.withContext
@@ -36,14 +36,19 @@ import org.webrtc.SessionDescription
 import org.webrtc.audio.AudioProcessingOptions
 import org.webrtc.audio.JavaAudioDeviceModule
 
-/** A single, non-trickle WebRTC session. Public synchronous operations run on the main thread. */
+/**
+ * A single, non-trickle WebRTC session. Synchronous operations and the onset
+ * listener run on [owner]. Suspend operations dispatch to the same looper.
+ * Close the peer on that looper before shutting down a caller-owned handler.
+ */
 class AndroidRealtimePeer(
     context: Context,
     private val channelLabel: String = OPENAI_CHANNEL,
+    private val owner: Handler = Handler(Looper.getMainLooper()),
     private val configureAudio: JavaAudioDeviceModule.Builder.() -> Unit = {},
 ) : RealtimePeer {
     private val context = context.applicationContext
-    private val main = Handler(Looper.getMainLooper())
+    private val dispatcher = owner.asCoroutineDispatcher().immediate
     private val incoming = Channel<String>(EVENT_QUEUE_CAPACITY)
     override val events: ReceiveChannel<String> = incoming
 
@@ -70,7 +75,7 @@ class AndroidRealtimePeer(
 
     private data class SdpResult(val description: SessionDescription?)
 
-    override suspend fun offer(withMicrophone: Boolean): String = withContext(Dispatchers.Main.immediate) {
+    override suspend fun offer(withMicrophone: Boolean): String = withContext(dispatcher) {
         if (state == State.CLOSED) throw closedReason ?: IOException("WebRTC peer closed")
         check(state == State.NEW) { "A peer can create only one offer" }
         state = State.OFFERING
@@ -88,16 +93,16 @@ class AndroidRealtimePeer(
             state = State.OFFERED
             sdp
         } catch (error: CancellationException) {
-            closeOnMain(null)
+            closeOnOwner(null)
             throw error
         } catch (error: Exception) {
             val failure = error as? IOException ?: IOException("Could not create WebRTC offer", error)
-            closeOnMain(failure)
+            closeOnOwner(failure)
             throw failure
         }
     }
 
-    override suspend fun connect(answerSdp: String) = withContext(Dispatchers.Main.immediate) {
+    override suspend fun connect(answerSdp: String) = withContext(dispatcher) {
         if (state == State.CLOSED) throw closedReason ?: IOException("WebRTC peer closed")
         check(state == State.OFFERED) { "An offer must be created before connecting" }
         state = State.CONNECTING
@@ -110,17 +115,17 @@ class AndroidRealtimePeer(
             if (state == State.CLOSED) throw IOException("WebRTC peer closed while connecting")
             state = State.OPEN
         } catch (error: CancellationException) {
-            closeOnMain(null)
+            closeOnOwner(null)
             throw error
         } catch (error: Exception) {
             val failure = error as? IOException ?: IOException("Could not connect WebRTC peer", error)
-            closeOnMain(failure)
+            closeOnOwner(failure)
             throw failure
         }
     }
 
     override fun send(message: String): Boolean {
-        checkMainThread()
+        checkOwnerThread()
         val dataChannel = channel ?: return false
         if (state != State.OPEN || dataChannel.state() != DataChannel.State.OPEN) return false
         val bytes = message.toByteArray(Charsets.UTF_8)
@@ -129,7 +134,7 @@ class AndroidRealtimePeer(
     }
 
     override fun microphone(enabled: Boolean) {
-        checkMainThread()
+        checkOwnerThread()
         if (!enabled) {
             stopMicrophone()
             return
@@ -153,7 +158,7 @@ class AndroidRealtimePeer(
      * Calling this before the offer also permits receive-only audio for a text session.
      */
     fun playout(enabled: Boolean) {
-        checkMainThread()
+        checkOwnerThread()
         if (state == State.CLOSED) {
             if (enabled) throw IOException("WebRTC peer is closed")
             return
@@ -167,19 +172,19 @@ class AndroidRealtimePeer(
 
     /**
      * Install an optional, local microphone-onset hint before creating the offer.
-     * The listener runs on the main thread and is never called after mute or close.
+     * The listener runs on the owner thread and is never called after mute or close.
      * Server voice activity detection remains responsible for recognizing a speech turn.
      */
     fun detectSpeech(onset: (() -> Unit)?) {
-        checkMainThread()
+        checkOwnerThread()
         check(state == State.NEW) { "Set the speech listener before creating the offer" }
         speechOnset = onset
         voiceOnset = if (onset == null) null else VoiceOnset()
     }
 
     override fun close() {
-        checkMainThread()
-        closeOnMain(null)
+        checkOwnerThread()
+        closeOnOwner(null)
     }
 
     private fun initialize(withMicrophone: Boolean) {
@@ -227,7 +232,7 @@ class AndroidRealtimePeer(
             override fun onRemoveStream(stream: MediaStream) = Unit
             override fun onDataChannel(dataChannel: DataChannel) {
                 // We create the only channel; discard any independently opened remote channel.
-                main.post { dataChannel.close(); dataChannel.dispose() }
+                owner.post { dataChannel.close(); dataChannel.dispose() }
             }
             override fun onRenegotiationNeeded() = Unit
             override fun onConnectionChange(state: PeerConnection.PeerConnectionState) {
@@ -281,11 +286,11 @@ class AndroidRealtimePeer(
         dataChannel.registerObserver(object : DataChannel.Observer {
             override fun onBufferedAmountChange(previousAmount: Long) = Unit
             override fun onStateChange() {
-                main.post {
+                owner.post {
                     if (state == State.CLOSED) return@post
                     when (dataChannel.state()) {
                         DataChannel.State.OPEN -> opened.complete(Unit)
-                        DataChannel.State.CLOSED -> closeOnMain(IOException("WebRTC data channel closed"))
+                        DataChannel.State.CLOSED -> closeOnOwner(IOException("WebRTC data channel closed"))
                         else -> Unit
                     }
                 }
@@ -325,9 +330,9 @@ class AndroidRealtimePeer(
     }
 
     private fun audioFailure(message: String) {
-        main.post {
+        owner.post {
             if (state != State.CLOSED && recording) {
-                closeOnMain(IOException("Microphone failed: $message"))
+                closeOnOwner(IOException("Microphone failed: $message"))
             }
         }
     }
@@ -337,7 +342,7 @@ class AndroidRealtimePeer(
         val detector = voiceOnset ?: return
         val generation = recordingGeneration.get()
         if (!detector.accept(samples.data, samples.sampleRate, samples.channelCount)) return
-        main.post {
+        owner.post {
             if (recording && state == State.OPEN && recordingGeneration.get() == generation) {
                 speechOnset?.invoke()
             }
@@ -347,7 +352,7 @@ class AndroidRealtimePeer(
     private fun failFromCallback(message: String) {
         // PeerConnection.dispose must run after the native callback has returned.
         if (callbackFailurePending.compareAndSet(false, true)) {
-            main.post { if (state != State.CLOSED) closeOnMain(IOException(message)) }
+            owner.post { if (state != State.CLOSED) closeOnOwner(IOException(message)) }
         }
     }
 
@@ -360,7 +365,7 @@ class AndroidRealtimePeer(
         peer?.setAudioRecording(false)
     }
 
-    private fun closeOnMain(reason: IOException?) {
+    private fun closeOnOwner(reason: IOException?) {
         if (state == State.CLOSED) return
         state = State.CLOSED
         val closed = reason ?: IOException("WebRTC peer closed")
@@ -391,8 +396,8 @@ class AndroidRealtimePeer(
         audioScheduler = null
     }
 
-    private fun checkMainThread() {
-        check(Looper.myLooper() == Looper.getMainLooper()) { "WebRTC peer operations must run on the main thread" }
+    private fun checkOwnerThread() {
+        check(Looper.myLooper() == owner.looper) { "WebRTC peer operations must run on the owner thread" }
     }
 
     private companion object {

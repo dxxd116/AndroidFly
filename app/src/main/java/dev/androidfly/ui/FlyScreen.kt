@@ -183,7 +183,12 @@ internal fun FlyScreen(app: FlyApp, compact: Boolean, leave: () -> Unit) {
                         else -> profile.endpoint.toUri().host.orEmpty()
                     }
                     LiveSetup(apps, profile.label + " · " + profile.model, destination,
-                        editor.text, liveError, launch != null, ::goBack, { providerSettings() }) { target, text, feedback ->
+                        editor.text, liveError, launch != null || service?.checkingAccess == true, ::goBack, { providerSettings() },
+                        onCheckAccess = { target ->
+                            editor.cancelVoice()
+                            val access = service
+                            if (access == null) notice = Notice.ACCESS else liveError = access.checkAccess(target)
+                        }) { target, text, feedback ->
                         when {
                             service == null -> notice = Notice.ACCESS
                             HttpsSignaling.validationError(profile) != null -> providerSettings()

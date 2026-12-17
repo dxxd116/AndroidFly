@@ -5,6 +5,7 @@ import com.google.gson.JsonObject
 import dev.androidfly.engine.MAX_INSTRUCTION_LENGTH
 import dev.androidfly.engine.model.strictJson
 import dev.androidfly.engine.realtime.OpenAiEvents
+import dev.androidfly.engine.realtime.Provider
 import dev.androidfly.engine.realtime.RealtimeInput
 import dev.androidfly.engine.realtime.RealtimePeer
 import dev.androidfly.engine.realtime.RealtimeProfile
@@ -12,6 +13,8 @@ import dev.androidfly.engine.realtime.ServerEvent
 import dev.androidfly.engine.realtime.SignalResult
 import dev.androidfly.engine.realtime.Signaling
 import java.util.UUID
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -19,6 +22,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** A provider adapter owns the conversation protocol, never the phone or the action loop. */
@@ -28,7 +32,8 @@ fun interface LiveModelFactory {
 
 /**
  * One reader for the entire call. Speech events must still be processed during a slow tool
- * response, an Android gesture, a review or spoken feedback. All operations use the main scope.
+ * response, an Android gesture, a review or spoken feedback. The peer and pending responses
+ * belong to the speech thread. Only immutable observation data goes to the video worker.
  */
 class LiveRealtime(
     private val scope: CoroutineScope,
@@ -37,12 +42,14 @@ class LiveRealtime(
     private val peer: RealtimePeer,
     private val feedback: Boolean,
     private val playout: (Boolean) -> Unit = {},
+    private val videoContext: CoroutineContext = EmptyCoroutineContext,
 ) : LiveModel {
-    private enum class Kind { TRANSCRIPT, ACTION, AUDIO }
+    private enum class Kind { TRANSCRIPT, STOP_CHECK, ACTION, AUDIO }
     private class Pending(val id: String, val kind: Kind) {
         val reply = CompletableDeferred<String>()
         val played = CompletableDeferred<Unit>()
         var responseId: String? = null
+        var sent = false
     }
 
     private var reader: Job? = null
@@ -95,9 +102,14 @@ class LiveRealtime(
             add("output_modalities", JsonArray().apply { add(if (feedback) "audio" else "text") })
             add("audio", JsonObject().apply {
                 add("input", JsonObject().apply {
+                    // The phone is normally held close. Custom endpoints may not
+                    // implement OpenAI's optional audio preprocessing settings.
+                    if (profile.provider == Provider.OPENAI) {
+                        add("noise_reduction", JsonObject().apply { addProperty("type", "near_field") })
+                    }
                     add("turn_detection", JsonObject().apply {
                         addProperty("type", "server_vad")
-                        addProperty("threshold", 0.45)
+                        addProperty("threshold", if (profile.provider == Provider.OPENAI) 0.55 else 0.45)
                         addProperty("prefix_padding_ms", 500)
                         // Keep a natural pause between clauses in the same audio item.
                         // Interruption is still triggered by speech_started, not the end of speech.
@@ -127,6 +139,8 @@ class LiveRealtime(
                 val id = event.itemId()
                 if (id != activeSpeech) {
                     activeSpeech = id
+                    // Retire any previous response before a slow frame can be sent.
+                    interrupt()
                     listener?.invoke(SpeechSignal.Started)
                 }
             }
@@ -161,7 +175,7 @@ class LiveRealtime(
                     val content = (output?.get("content") as? JsonArray)?.singleOrNull() as? JsonObject
                     val message = output?.string("type") == "message" && output.string("role") == "assistant"
                     val value = when (request.kind) {
-                        Kind.TRANSCRIPT -> if (message && content?.string("type") == "output_text")
+                        Kind.TRANSCRIPT, Kind.STOP_CHECK -> if (message && content?.string("type") == "output_text")
                             content.string("text")?.trim() else null
                         Kind.ACTION -> if (output?.string("type") == "function_call" &&
                             output.string("name") == "propose_action" && output.string("status") == "completed"
@@ -223,12 +237,23 @@ class LiveRealtime(
         repeat(2) { attempt ->
             lateinit var menu: VisualProtocol.Menu
             val args = request(Kind.ACTION) { id ->
-                menu = VisualProtocol.request(id, input, retry = attempt == 1)
+                menu = withContext(videoContext) {
+                    VisualProtocol.request(id, input, retry = attempt == 1,
+                        useOriginalSpeech = profile.provider == Provider.OPENAI)
+                }
                 menu.payload
             }
             menu.resolve(args)?.let { return it }
         }
         throw LiveFailure("The provider did not select an available action. No action was taken.")
+    }
+
+    override suspend fun confirmStop(itemId: String): Boolean {
+        if (profile.provider != Provider.OPENAI) return true
+        val verdict = request(Kind.STOP_CHECK) { id ->
+            OpenAiEvents.request(id, CONFIRM_STOP, RealtimeInput.Speech(itemId))
+        }
+        return !verdict.equals("OTHER", ignoreCase = true)
     }
 
     override suspend fun speak(message: String) {
@@ -259,16 +284,24 @@ class LiveRealtime(
         }
     }
 
-    private suspend fun request(kind: Kind, encode: (String) -> String): String {
+    private suspend fun request(kind: Kind, encode: suspend (String) -> String): String {
         currentCoroutineContext().ensureActive()
         if (closed || pending != null) throw LiveFailure("Live is no longer ready.")
         val req = Pending(UUID.randomUUID().toString(), kind)
         pending = req
         try {
             if (kind == Kind.AUDIO) playout(true)
-            send(encode(req.id))
-            val reply = withTimeoutOrNull(25_000) { req.reply.await() }
-                ?: throw LiveFailure("The Live provider took too long to respond.")
+            val payload = encode(req.id)
+            currentCoroutineContext().ensureActive()
+            if (pending !== req || closed) throw CancellationException("Request superseded")
+            send(payload)
+            req.sent = true
+            val timeout = if (kind == Kind.STOP_CHECK) 5_000L else 25_000L
+            val reply = withTimeoutOrNull(timeout) { req.reply.await() } ?: run {
+                interrupt()
+                if (kind == Kind.STOP_CHECK) return "STOP"
+                throw LiveFailure("The Live provider took too long to respond.")
+            }
             if (kind == Kind.AUDIO && reply.isNotEmpty()) {
                 // WebRTC delivers the final audio packets after response.done.
                 withTimeoutOrNull(12_000) { req.played.await() }
@@ -299,7 +332,7 @@ class LiveRealtime(
         if (closed) return
         val req = pending ?: return
         pending = null
-        if (!req.reply.isCompleted) {
+        if (req.sent && !req.reply.isCompleted) {
             val id = req.responseId
             if (id != null) cancelRemote(id)
             else cancelled.add(req.id)
@@ -331,11 +364,15 @@ class LiveRealtime(
         ?: throw LiveFailure("The provider sent an invalid speech turn.")
 
     private companion object {
+        const val CONFIRM_STOP = "Listen independently to this single audio item. Return exactly STOP if the " +
+            "speaker clearly asks the assistant to stop or cancel. Return OTHER for a tap request, a control name, " +
+            "similar sounds, a fragment, background speech, silence or any uncertainty. Do not perform any action."
         const val TRANSCRIBE = "Transcribe the person's current instruction to an Android phone verbatim in its " +
             "original language. Preserve every step, pause or stop request, correction, negation and control name " +
             "in order, including the beginning and end of the utterance. In Mandarin, 先点 and 再点 introduce " +
             "ordered taps. Do not interpret these as times of day. Never fill in missing words or actions. " +
-            "Do not execute or answer. Return only the spoken words, or [inaudible] for a partial, unclear " +
-            "or background utterance, silence or noise."
+            "Do not execute or answer. Ignore phone playback, echo, speech from a video and bystanders. " +
+            "Never infer a stop, cancel or end request from silence or a fragment. Return only the words " +
+            "addressed to the phone, or [inaudible] for a partial, unclear or background utterance, silence or noise."
     }
 }

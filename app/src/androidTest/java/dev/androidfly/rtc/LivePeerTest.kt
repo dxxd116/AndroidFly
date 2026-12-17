@@ -5,12 +5,15 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.androidfly.MainActivity
+import java.io.IOException
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -18,7 +21,10 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.sin
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.android.asCoroutineDispatcher
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -58,6 +64,66 @@ class LivePeerTest {
         } finally {
             withContext(Dispatchers.Main) { client.close() }
         }
+    }
+
+    @Test fun dedicatedOwnerNegotiatesAndClosesWithoutUsingMainForPeerOperations() = runBlocking {
+        val ownerThread = HandlerThread("AndroidFly peer test").apply { start() }
+        val owner = Handler(ownerThread.looper)
+        val dispatcher = owner.asCoroutineDispatcher()
+        val client = AndroidRealtimePeer(ApplicationProvider.getApplicationContext(), owner = owner)
+        var remote: Loopback? = null
+        try {
+            assertTrue(runCatching { client.playout(false) }.exceptionOrNull() is IllegalStateException)
+            val offer = client.offer(false)
+            val other = withContext(Dispatchers.Main) { Loopback() }
+            remote = other
+            client.connect(other.answer(offer))
+            withContext(dispatcher) {
+                assertEquals(owner.looper, Looper.myLooper())
+                assertTrue(owner.looper != Looper.getMainLooper())
+                client.microphone(false)
+                client.playout(false)
+                assertTrue(client.send("dedicated owner"))
+            }
+            assertEquals("echo:dedicated owner", withTimeout(10_000) { client.events.receive() })
+            withContext(dispatcher) { client.close() }
+            assertTrue(client.events.receiveCatching().isClosed)
+        } finally {
+            withContext(dispatcher) { client.close() }
+            withContext(Dispatchers.Main) { remote?.close() }
+            ownerThread.quitSafely()
+            ownerThread.join(2_000)
+        }
+        assertFalse(ownerThread.isAlive)
+    }
+
+    @Test fun closingDedicatedOwnerDuringConnectReleasesWaiter() = runBlocking {
+        val ownerThread = HandlerThread("AndroidFly closing test").apply { start() }
+        val owner = Handler(ownerThread.looper)
+        val dispatcher = owner.asCoroutineDispatcher()
+        val client = AndroidRealtimePeer(ApplicationProvider.getApplicationContext(), owner = owner)
+        var remote: Loopback? = null
+        try {
+            val offer = client.offer(false)
+            val other = withContext(Dispatchers.Main) { Loopback() }
+            remote = other
+            val answer = other.answer(offer)
+            withContext(Dispatchers.Main) { other.close() }
+            withContext(dispatcher) {
+                val connecting = async(start = CoroutineStart.UNDISPATCHED) {
+                    runCatching { client.connect(answer) }
+                }
+                client.close()
+                assertTrue(withTimeout(10_000) { connecting.await() }.exceptionOrNull() is IOException)
+                assertFalse(client.send("after close"))
+            }
+        } finally {
+            withContext(dispatcher) { client.close() }
+            withContext(Dispatchers.Main) { remote?.close() }
+            ownerThread.quitSafely()
+            ownerThread.join(2_000)
+        }
+        assertFalse(ownerThread.isAlive)
     }
 
     @Test fun localOnsetRunsOnMainOnlyDuringAnActiveMicrophoneTurn() = runBlocking {
@@ -114,6 +180,69 @@ class LivePeerTest {
                 }
             }
         }
+    }
+
+    @Test fun localOnsetRunsOnDedicatedOwnerAndStopsOnMuteAndClose() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("testMutedMicrophone") == "true")
+        assumeTrue(Build.HARDWARE.startsWith("ranchu") || Build.HARDWARE.startsWith("goldfish"))
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        assumeTrue(context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+        val ownerThread = HandlerThread("AndroidFly speech test").apply { start() }
+        val owner = Handler(ownerThread.looper)
+        val dispatcher = owner.asCoroutineDispatcher()
+        val count = AtomicInteger()
+        val onOwner = AtomicBoolean(false)
+        val detected = CompletableDeferred<Unit>()
+        var sample = 0L
+        val client = AndroidRealtimePeer(context, owner = owner) {
+            setInputSampleRate(16_000)
+            setAudioBufferCallback { buffer, _, channels, rate, _, timestamp ->
+                buffer.clear()
+                buffer.order(ByteOrder.LITTLE_ENDIAN)
+                while (buffer.remaining() >= channels * 2) {
+                    val value = (900 * sin(2 * PI * 300 * sample++ / rate)).toInt().toShort()
+                    repeat(channels) { buffer.putShort(value) }
+                }
+                buffer.rewind()
+                timestamp
+            }
+        }
+        var remote: Loopback? = null
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                withContext(dispatcher) {
+                    client.detectSpeech {
+                        onOwner.set(Looper.myLooper() == owner.looper && Looper.myLooper() != Looper.getMainLooper())
+                        count.incrementAndGet()
+                        detected.complete(Unit)
+                    }
+                }
+                val offer = client.offer(true)
+                assertTrue(audioSection(offer).contains("a=sendrecv"))
+                val other = withContext(Dispatchers.Main) { Loopback() }
+                remote = other
+                client.connect(other.answer(offer))
+                delay(200)
+                assertEquals(0, count.get())
+                withContext(dispatcher) { client.microphone(true) }
+                withTimeout(8_000) { detected.await() }
+                assertTrue(onOwner.get())
+                assertEquals(1, count.get())
+                withContext(dispatcher) { client.microphone(false) }
+                delay(400)
+                assertEquals(1, count.get())
+                withContext(dispatcher) { client.close() }
+                delay(200)
+                assertEquals(1, count.get())
+            }
+        } finally {
+            withContext(dispatcher) { client.close() }
+            withContext(Dispatchers.Main) { remote?.close() }
+            ownerThread.quitSafely()
+            ownerThread.join(2_000)
+        }
+        assertFalse(ownerThread.isAlive)
     }
 
     @Test fun remoteAudioReachesPlayoutOnlyAfterItIsEnabled() = runBlocking {

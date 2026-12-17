@@ -11,28 +11,31 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.media.projection.MediaProjection
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.WindowInsets
 import android.view.WindowManager
-import android.view.accessibility.AccessibilityWindowInfo
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.get
 import androidx.core.graphics.scale
 import dev.androidfly.driver.AndroidDriver
+import dev.androidfly.driver.WindowKind
 import dev.androidfly.engine.Box
 import dev.androidfly.engine.Screen
 import dev.androidfly.engine.live.LiveFrame
 import dev.androidfly.engine.restricted
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executor
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToInt
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -46,20 +49,29 @@ import kotlinx.coroutines.withTimeoutOrNull
  */
 internal class AppFrames(
     private val service: AccessibilityService,
+    private val driver: AndroidDriver,
     projection: MediaProjection?,
+    private val video: Handler,
     private val onRevoked: () -> Unit,
 ) : AutoCloseable {
-    private val driver = AndroidDriver(service)
+    private val windows = requireNotNull(driver.liveWindows)
     private val mutex = Mutex()
+    private val main = Handler(Looper.getMainLooper())
+    private val videoDispatcher = video.asCoroutineDispatcher("AndroidFly video")
+    // A callback can arrive after the session worker has been quit. Run it so
+    // that it can close the supplied hardware buffer even in that case.
+    private val videoExecutor = Executor { command -> if (!video.post(command)) command.run() }
     var issue: String? = null
         private set
-    private var closed = false
+    @Volatile private var closed = false
     private var lastWindowRequest = 0L
     private val projected = projection?.let { token ->
-        ProjectionFrames(token) {
-            if (!closed) {
-                closed = true
-                onRevoked()
+        ProjectionFrames(token, video) {
+            main.post {
+                if (!closed) {
+                    closed = true
+                    onRevoked()
+                }
             }
         }
     }
@@ -85,24 +97,28 @@ internal class AppFrames(
         try {
             issue = "The app window changed during capture."
             if (closed || currentWindow(screen) != before || !samePrivateFields(screen)) return@withLock null
-            val source = if (projected != null) {
-                Rect(0, 0, raw.width, raw.height).takeIf {
-                    raw.width == before.visible.right - before.visible.left &&
-                        raw.height == before.visible.bottom - before.visible.top
+            val (aligned, result) = withContext(videoDispatcher) {
+                val source = if (projected != null) {
+                    Rect(0, 0, raw.width, raw.height).takeIf {
+                        raw.width == before.visible.right - before.visible.left &&
+                            raw.height == before.visible.bottom - before.visible.top
+                    }
+                } else windowSource(raw.width, raw.height, before.bounds, before.visible)
+                if (source == null) false to null else {
+                    val masked = sensitiveAreas(screen, before.obstacles + before.systemBars, before.visible,
+                        ceil(12f * before.density).toInt())
+                    true to encodeFrame(raw, source, before.visible, masked, before.obstacles)
                 }
-            } else windowSource(raw.width, raw.height, before.bounds, before.visible)
-            if (source == null) {
+            }
+            if (!aligned) {
                 issue = "The image does not align with the app window. Try full-screen portrait mode."
                 return@withLock null
             }
-            val masked = sensitiveAreas(screen, before.obstacles + before.systemBars, before.visible,
-                ceil(12f * before.density).toInt())
-            val result = withContext(Dispatchers.Default) { encodeFrame(raw, source, before.visible, masked) }
             if (closed || currentWindow(screen) != before || !samePrivateFields(screen)) return@withLock null
             issue = if (result == null) "The app image was blank, protected or too large to share." else null
             result
         } finally {
-            raw.recycle()
+            recycleOnHandler(video, raw)
         }
     }
 
@@ -118,42 +134,31 @@ internal class AppFrames(
     private fun currentWindow(screen: Screen): WindowSnapshot? {
         if (screen.windowId < 0 || screen.packageName == service.packageName) return null
         val display = displaySize()
-        val windows = service.windows
-        try {
-            val active = windows.asSequence()
-                .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && (it.isActive || it.isFocused) }
-                .maxWithOrNull(compareBy<AccessibilityWindowInfo> { it.isActive }
-                    .thenBy { it.isFocused }.thenBy { it.layer }) ?: return null
-            val root = active.root ?: return null
-            val activePackage = try { root.packageName?.toString() } finally { root.recycle() }
-            if (active.id != screen.windowId || activePackage != screen.packageName) return null
-            val bounds = Rect().also(active::getBoundsInScreen).asBox()
-            val displayBounds = Box(0, 0, display.widthPixels, display.heightPixels)
-            val visible = intersection(bounds, displayBounds) ?: return null
-            val obstacles = mutableListOf<Box>()
-            for (window in windows) {
-                if (window.id == active.id || window.layer <= active.layer) continue
-                val overlap = intersection(Rect().also(window::getBoundsInScreen).asBox(), visible) ?: continue
-                if (window.type == AccessibilityWindowInfo.TYPE_APPLICATION ||
-                    projected != null && window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
-                ) return null
-                // A large system surface can be a notification shade or a permission prompt.
-                if (projected != null && window.type == AccessibilityWindowInfo.TYPE_SYSTEM &&
-                    area(overlap) > area(visible) / 3
-                ) return null
-                // Android 14+ captures the window beneath accessibility overlays directly.
-                // The control bar can change height during approval without changing the app.
-                if (projected != null || window.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) {
-                    obstacles += overlap
-                }
+        val active = windows.current() ?: return null
+        val activePackage = active.root.packageName?.toString()
+        active.recycle()
+        if (active.info.id != screen.windowId || activePackage != screen.packageName) return null
+        val bounds = active.info.bounds
+        val displayBounds = Box(0, 0, display.widthPixels, display.heightPixels)
+        val visible = intersection(bounds, displayBounds) ?: return null
+        val obstacles = mutableListOf<Box>()
+        for (window in active.above) {
+            val overlap = intersection(window.bounds, visible) ?: continue
+            if (window.kind == WindowKind.APP || projected != null && window.kind == WindowKind.IME) return null
+            if (projected != null && window.kind == WindowKind.SYSTEM && area(overlap) > area(visible) / 3) return null
+            // Window screenshots exclude our toolbar. Projection still needs its pixels masked.
+            if (projected != null || window.kind != WindowKind.ACCESSIBILITY) {
+                // A microphone indicator can appear or disappear entirely inside an
+                // already masked status bar. It doesn't change the usable app area.
+                if (obstacles.any { intersection(it, overlap) == overlap }) continue
+                obstacles.removeAll { intersection(it, overlap) == it }
+                obstacles += overlap
             }
-            return WindowSnapshot(
-                bounds, visible, obstacles.sortedWith(compareBy({ it.left }, { it.top }, { it.right }, { it.bottom })),
-                systemBars(display), display.widthPixels, display.heightPixels, display.densityDpi, display.density,
-            )
-        } finally {
-            windows.forEach { it.recycle() }
         }
+        return WindowSnapshot(
+            bounds, visible, obstacles.sortedWith(compareBy({ it.left }, { it.top }, { it.right }, { it.bottom })),
+            systemBars(display), display.widthPixels, display.heightPixels, display.densityDpi, display.density,
+        )
     }
 
     private fun displaySize(): DisplayMetrics = DisplayMetrics().also {
@@ -198,6 +203,11 @@ internal class AppFrames(
                     val callback = object : AccessibilityService.TakeScreenshotCallback {
                         override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
                             val hardware = result.hardwareBuffer
+                            if (closed || !continuation.isActive || Looper.myLooper() != video.looper) {
+                                hardware.close()
+                                if (continuation.isActive) continuation.resume(ScreenshotOutcome.Failure)
+                                return
+                            }
                             val software = try {
                                 val wrapped = Bitmap.wrapHardwareBuffer(hardware, result.colorSpace)
                                 try {
@@ -215,27 +225,20 @@ internal class AppFrames(
                             if (continuation.isActive) {
                                 continuation.resume(
                                     software?.let(ScreenshotOutcome::Success) ?: ScreenshotOutcome.Failure,
-                                ) { software?.recycle() }
-                            } else software?.recycle()
+                                ) { recycleOnHandler(video, software) }
+                            } else recycleOnHandler(video, software)
                         }
 
                         override fun onFailure(errorCode: Int) {
                             if (!continuation.isActive) return
-                            issue = when {
-                                errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW ->
-                                    "Android protects this app window from screen capture."
-                                errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT ->
-                                    "Android temporarily limited screen capture. Please try again."
-                                else -> "Android couldn’t capture this app window (error $errorCode)."
-                            }
                             continuation.resume(
                                 if (errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT)
-                                    ScreenshotOutcome.RateLimited else ScreenshotOutcome.Failure,
+                                    ScreenshotOutcome.RateLimited else ScreenshotOutcome.Error(errorCode),
                             )
                         }
                     }
                     try {
-                        service.takeScreenshotOfWindow(windowId, service.mainExecutor, callback)
+                        service.takeScreenshotOfWindow(windowId, videoExecutor, callback)
                     } catch (_: SecurityException) {
                         if (continuation.isActive) continuation.resume(ScreenshotOutcome.Failure)
                     } catch (_: IllegalArgumentException) {
@@ -246,7 +249,16 @@ internal class AppFrames(
             when (outcome) {
                 is ScreenshotOutcome.Success -> return outcome.bitmap
                 ScreenshotOutcome.Failure -> return null
-                ScreenshotOutcome.RateLimited -> if (attempt == 0) delay(MIN_WINDOW_INTERVAL_MS)
+                is ScreenshotOutcome.Error -> {
+                    issue = if (outcome.code == AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW)
+                        "Android protects this app window from screen capture."
+                    else "Android couldn’t capture this app window (error ${outcome.code})."
+                    return null
+                }
+                ScreenshotOutcome.RateLimited -> {
+                    issue = "Android temporarily limited screen capture. Please try again."
+                    if (attempt == 0) delay(MIN_WINDOW_INTERVAL_MS)
+                }
             }
         }
         return null
@@ -266,8 +278,14 @@ internal class AppFrames(
 
 private sealed interface ScreenshotOutcome {
     data class Success(val bitmap: Bitmap) : ScreenshotOutcome
+    data class Error(val code: Int) : ScreenshotOutcome
     data object Failure : ScreenshotOutcome
     data object RateLimited : ScreenshotOutcome
+}
+
+/** Return a bitmap to the video worker, including when a coroutine is cancelled. */
+internal fun recycleOnHandler(handler: Handler, bitmap: Bitmap?) {
+    if (bitmap != null && !handler.post(bitmap::recycle)) bitmap.recycle()
 }
 
 private data class WindowSnapshot(
@@ -281,7 +299,6 @@ private data class WindowSnapshot(
     val density: Float,
 )
 
-private fun Rect.asBox() = Box(left, top, right, bottom)
 private fun area(box: Box) = (box.right - box.left).toLong() * (box.bottom - box.top)
 
 internal fun intersection(first: Box, second: Box): Box? {
@@ -316,7 +333,9 @@ internal fun sensitiveAreas(screen: Screen, obscured: List<Box>, bounds: Box, pa
     }
 
 /** JPEG and signature only exist in memory. The output coordinates describe the visible window. */
-internal fun encodeFrame(source: Bitmap, sourceRect: Rect, bounds: Box, masked: List<Box>): LiveFrame? {
+internal fun encodeFrame(
+    source: Bitmap, sourceRect: Rect, bounds: Box, masked: List<Box>, obscured: List<Box> = emptyList(),
+): LiveFrame? {
     val width = bounds.right - bounds.left
     val height = bounds.bottom - bounds.top
     if (width <= 0 || height <= 0 || sourceRect.isEmpty) return null
@@ -351,7 +370,7 @@ internal fun encodeFrame(source: Bitmap, sourceRect: Rect, bounds: Box, masked: 
                     }
                     // A fully black projection can be a protected window. It is not actionable.
                     if (signature.all { (it.toInt() and 0xff) <= 1 }) return null
-                    return LiveFrame(output.toByteArray(), bounds, bitmap.width, bitmap.height, signature)
+                    return LiveFrame(output.toByteArray(), bounds, bitmap.width, bitmap.height, signature, obscured)
                 }
             }
             if (max(bitmap.width, bitmap.height) <= MIN_FRAME_EDGE) return null

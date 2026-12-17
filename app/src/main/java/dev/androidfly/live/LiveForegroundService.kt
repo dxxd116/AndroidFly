@@ -11,9 +11,12 @@ import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import dev.androidfly.FlyService
 import dev.androidfly.R
+import dev.androidfly.driver.AndroidDriver
+import dev.androidfly.driver.LiveWindowMute
 import dev.androidfly.engine.Action
 import dev.androidfly.engine.AppInfo
 import dev.androidfly.engine.Execution
@@ -22,12 +25,15 @@ import dev.androidfly.engine.Screen
 import dev.androidfly.engine.TaskState
 import dev.androidfly.engine.live.LiveDevice
 import dev.androidfly.engine.live.LiveFrame
+import dev.androidfly.engine.live.LiveHold
 import dev.androidfly.engine.live.LiveModelFactory
 import dev.androidfly.engine.live.LiveOperation
 import dev.androidfly.engine.live.LiveRealtime
 import dev.androidfly.engine.live.LiveRunner
 import dev.androidfly.engine.live.liveScreenBlock
 import dev.androidfly.engine.realtime.RealtimeProfile
+import dev.androidfly.engine.realtime.SignalResult
+import dev.androidfly.engine.realtime.Signaling
 import dev.androidfly.fly
 import dev.androidfly.rtc.AndroidRealtimePeer
 import java.util.UUID
@@ -59,6 +65,7 @@ class LiveForegroundService : Service() {
     private var owner: FlyService? = null
     private var runner: LiveRunner? = null
     private var frames: AppFrames? = null
+    private var mediaThreads: LiveMediaThreads? = null
     private var stopped = false
     private var sessionId: String? = null
 
@@ -101,17 +108,23 @@ class LiveForegroundService : Service() {
                 finishEarly("Screen sharing was not granted.")
                 return START_NOT_STICKY
             }
-            val capture = AppFrames(access, projection) { stop("Screen sharing ended") }
+            val driver = access.driver.forLive(request.target)
+            val media = LiveMediaThreads()
+            mediaThreads = media
+            val capture = AppFrames(access, driver, projection, media.video) { stop("Screen sharing ended") }
             frames = capture
-            scope.launch { open(access, request, capture) }
+            scope.launch { open(access, driver, request, capture, media) }
         } catch (_: RuntimeException) {
             finishEarly("Android couldn’t start Live. Check microphone and screen access.")
         }
         return START_NOT_STICKY
     }
 
-    private suspend fun open(access: FlyService, request: LiveLaunch, capture: AppFrames) {
-        val driver = access.driver
+    private suspend fun open(
+        access: FlyService, driver: AndroidDriver, request: LiveLaunch, capture: AppFrames, media: LiveMediaThreads,
+    ) {
+        val windows = requireNotNull(driver.liveWindows)
+        fun observePhone() = access.readLiveScreen(driver, request.target)
         try {
             if (!access.unlocked() || request.profile != fly.preferences.value.active) {
                 return finishEarly("The session changed. Start Live again.")
@@ -120,58 +133,102 @@ class LiveForegroundService : Service() {
                 return finishEarly("The selected app could not open.")
             }
             Log.i("AndroidFlyLive", "Waiting for the selected app")
-            val first = withTimeoutOrNull(8_000) {
+            val first = withTimeoutOrNull(20_000) {
                 // Do not request a root from the activity we are still leaving. Its
                 // accessibility callbacks need the same main looper as this service.
                 fly.composing.first { !it }
                 delay(350)
                 var screen: Screen?
                 do {
-                    screen = driver.observe()
+                    screen = observePhone()
                     if (screen?.packageName == request.target.packageName && !driver.liveGestureInProgress) break
                     delay(160)
                 } while (true)
                 screen
-            } ?: return finishEarly("The selected app did not become visible.")
+            } ?: run {
+                Log.i("AndroidFlyLive", "Timed out waiting for the selected phone window")
+                return finishEarly("The selected app did not become visible.")
+            }
             liveScreenBlock(request.target, first)?.let { return finishEarly(it) }
             Log.i("AndroidFlyLive", "Selected app ready for Live")
             val device = object : LiveDevice {
                 override val captureIssue get() = capture.issue
-                override fun observe(): Screen? {
-                    // Some launchers and tab bars change selection without invalidating
-                    // the cached nodes. Compare the image against a fresh accessibility tree.
-                    if (Build.VERSION.SDK_INT >= 33) access.clearCache()
-                    return driver.observe()
-                }
+                override val windowInterrupted get() = windows.interrupted
+                override val requiresHiddenKeyboard = request.projectionGrant != null
+                override fun observe(): Screen? = observePhone()
                 override suspend fun capture(screen: Screen) = capture.capture(screen)
+                private var lastHold: LiveHold? = null
+                override fun holdFor(screen: Screen, operation: LiveOperation): LiveHold? {
+                    val hold = windows.holdFor(screen, operation)
+                    if (hold != lastHold) {
+                        Log.i("AndroidFlyLive", "Action hold=${hold ?: "cleared"}")
+                        lastHold = hold
+                    }
+                    return hold
+                }
                 override suspend fun execute(screen: Screen, frame: LiveFrame, operation: LiveOperation): Execution {
                     if (driver.liveGestureInProgress || !access.unlocked() || stopped) return Execution.Stale
-                    return when (operation) {
+                    val result = when (operation) {
                         is LiveOperation.Semantic -> driver.perform(screen, operation.action)
                         is LiveOperation.Gesture -> driver.performLiveGesture(screen, frame.bounds, operation)
                     }
+                    Log.i("AndroidFlyLive", "Phone action applied=${result == Execution.Applied}")
+                    return result
                 }
             }
             // The built-in OpenAI and compatible custom endpoints share one wire dialect.
             // Other providers can replace this factory without gaining control of the driver.
             val factory = LiveModelFactory { profile, feedback ->
-                val peer = AndroidRealtimePeer(applicationContext, profile.dataChannel)
-                peer.detectSpeech { runner?.localSpeechStarted() }
-                LiveRealtime(scope, profile, fly.signaling, peer, feedback, peer::playout)
+                media.model(scope) { speechScope ->
+                    val peer = AndroidRealtimePeer(applicationContext, profile.dataChannel, owner = media.speech)
+                    peer.detectSpeech { scope.launch { runner?.localSpeechStarted() } }
+                    val signaling = Signaling { config, offer ->
+                        fly.signaling.exchange(config, offer).also { result ->
+                            Log.i("AndroidFlyLive", "WebRTC answer received=${result is SignalResult.Answer}")
+                        }
+                    }
+                    LiveRealtime(speechScope, profile, signaling, peer, feedback, peer::playout, media.videoDispatcher)
+                }
             }
             val model = factory.create(request.profile, request.feedback)
+            var lastPhase: Phase? = null
+            var lastCount = -1
             val active = LiveRunner(scope, request.target, device, model, fly.preferences.value.pace,
                 { !stopped && access.unlocked() && fly.service.value === access && request.profile == fly.preferences.value.active },
-                { access.liveState(this, it) }, ::release)
+                {
+                    if (lastPhase != it.phase || lastCount != it.steps.size) {
+                        lastPhase = it.phase
+                        lastCount = it.steps.size
+                        Log.i("AndroidFlyLive", "Live phase=$lastPhase verified=$lastCount")
+                    }
+                    access.liveState(this, it)
+                }, ::release, { event -> Log.i("AndroidFlyLive", "Voice event=$event") })
             runner = active
             active.start(request.instruction)
-            // Speech must also stop if the app changes while waiting for an instruction.
+            // Window/IME animations can briefly leave no usable accessibility tree. Never
+            // dispatch through a gap. Mute longer obstructions until the target is verified.
+            val mute = LiveWindowMute()
             while (scope.isActive) {
                 delay(550)
-                val current = driver.observe()
-                if (current == null || !access.unlocked() || liveScreenBlock(request.target, current) != null) {
-                    stop("Live stopped when the selected app became unavailable")
+                if (!access.unlocked() || fly.service.value !== access || request.profile != fly.preferences.value.active) {
+                    stop("The phone or Live session changed")
+                    break
                 }
+                val current = observePhone()
+                if (current == null && windows.interrupted) {
+                    if (mute.shouldMute(windows.muteWhileWaiting, SystemClock.elapsedRealtime())) {
+                        active.windowObscured(true)
+                    }
+                    continue
+                }
+                val block = current?.let { liveScreenBlock(request.target, it) }
+                if (current == null || block != null) {
+                    Log.i("AndroidFlyLive", "Selected phone window unavailable or restricted: ${block ?: "no window"}")
+                    stop("Live stopped when the selected app became unavailable")
+                    break
+                }
+                mute.reset()
+                active.windowObscured(false)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -181,7 +238,7 @@ class LiveForegroundService : Service() {
     }
 
     internal fun outsideTouch() {
-        if (runner?.dispatching != true && owner?.driver?.liveGestureInProgress != true) pause()
+        if (owner?.driver?.liveGestureInProgress != true) runner?.outsideTouch()
     }
 
     internal fun pause() = runner?.pause() ?: stop("Live setup paused")
@@ -207,6 +264,8 @@ class LiveForegroundService : Service() {
         scope.cancel()
         frames?.close()
         frames = null
+        mediaThreads?.close()
+        mediaThreads = null
         runner = null
         owner?.liveEnded(this)
         owner = null

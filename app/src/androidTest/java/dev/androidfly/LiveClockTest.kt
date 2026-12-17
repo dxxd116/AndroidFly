@@ -119,8 +119,45 @@ class LiveClockTest {
                     }
                     assertEquals(1, server.requests.size)
                     assertEquals(1, server.peers.size)
+                    val verifiedBeforePause = access.state.value.steps.toList()
+                    val choicesBeforePause = model.records.toList()
+                    val imagesBeforePause = remote.receivedImages.size
+                    val responsesBeforePause = remote.received.count { it == "response.create" }
                     remote.turn("stop", "停止")
-                    awaitState { it.phase == Phase.STOPPED && it.message == "Stopped by voice" }
+                    val paused = awaitState { it.phase == Phase.PAUSED && it.message == "Heard stop · paused" }
+                    assertEquals(verifiedBeforePause, paused.steps)
+                    assertEquals(1, server.requests.size)
+                    assertSame(remote, server.peers.single())
+                    assertEquals(choicesBeforePause, model.records.toList())
+                    assertEquals(imagesBeforePause, remote.receivedImages.size)
+                    assertEquals(responsesBeforePause + 1, remote.received.count { it == "response.create" })
+                    assertTrue(selected(steps.first()))
+                    assertFalse(selected("Timers"))
+
+                    withContext(Dispatchers.Main) { access.resume() }
+                    awaitState { it.phase == Phase.RUNNING && it.message == "Listening…" }
+                    // Wait through a full action preview window to catch an accidentally resumed tap.
+                    delay(Pace.DELIBERATE.previewMs + 300)
+                    assertEquals(Phase.RUNNING, access.state.value.phase)
+                    assertEquals(verifiedBeforePause, access.state.value.steps)
+                    assertEquals(1, server.requests.size)
+                    assertSame(remote, server.peers.single())
+                    assertEquals(choicesBeforePause, model.records.toList())
+                    assertEquals(imagesBeforePause, remote.receivedImages.size)
+                    assertEquals(responsesBeforePause + 1, remote.received.count { it == "response.create" })
+                    assertTrue(selected(steps.first()))
+                    assertFalse(selected("Timers"))
+
+                    remote.turn("end", "结束实时控制")
+                    val ended = awaitState { it.phase == Phase.STOPPED && it.message == "Live ended by voice" }
+                    assertEquals(verifiedBeforePause, ended.steps)
+                    assertEquals(1, server.requests.size)
+                    assertSame(remote, server.peers.single())
+                    assertEquals(choicesBeforePause, model.records.toList())
+                    assertEquals(imagesBeforePause, remote.receivedImages.size)
+                    assertEquals(responsesBeforePause + 2, remote.received.count { it == "response.create" })
+                    assertTrue(selected(steps.first()))
+                    assertFalse(selected("Timers"))
                 }
             } finally {
                 withContext(Dispatchers.Main) {

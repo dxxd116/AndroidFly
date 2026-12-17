@@ -71,6 +71,7 @@ internal fun LiveSetup(
     busy: Boolean,
     onBack: () -> Unit,
     onProvider: () -> Unit,
+    onCheckAccess: ((AppInfo) -> Unit)? = null,
     onStart: (AppInfo, String, Boolean) -> Unit,
 ) {
     var packageName by rememberSaveable { mutableStateOf<String?>(null) }
@@ -131,6 +132,12 @@ internal fun LiveSetup(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
                         Icon(Icons.Rounded.ArrowDropDown, null)
+                    }
+                    if (selected != null && onCheckAccess != null) {
+                        TextButton(onClick = { onCheckAccess(selected) }, enabled = !busy,
+                            modifier = Modifier.testTag("check-app-access")) { Text("Check app access") }
+                        Text("Opens the selected app locally for 20 seconds. No microphone or screen sharing.",
+                            fontSize = 13.sp, lineHeight = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }

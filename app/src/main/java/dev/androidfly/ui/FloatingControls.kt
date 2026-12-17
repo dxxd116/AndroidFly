@@ -233,7 +233,7 @@ private fun FlyBar(state: TaskState, service: FlyService, drag: (Float, Float) -
                                 fontSize = 11.sp, color = Color(0xFFC0C9EB), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
-                    if (running || paused) IconButton(onClick = if (paused) service::resume else service::pause) {
+                    if ((running || paused) && !service.checkingAccess) IconButton(onClick = if (paused) service::resume else service::pause) {
                         Icon(if (paused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause, if (paused) "Resume" else "Pause")
                     }
                     if (phase != Phase.REVIEW && state.liveDetail == null) IconButton(onClick = service::showComposer) {

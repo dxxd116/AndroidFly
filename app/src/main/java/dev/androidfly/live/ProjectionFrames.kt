@@ -23,9 +23,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 /** Owns one consented MediaProjection and its display, surface and image buffers. */
 internal class ProjectionFrames(
     private val projection: MediaProjection,
+    private val handler: Handler,
     private val onRevoked: () -> Unit,
 ) : AutoCloseable {
-    private val handler = Handler(Looper.getMainLooper())
     private var reader: ImageReader? = null
     private var display: VirtualDisplay? = null
     private var displayWidth = 0
@@ -50,59 +50,64 @@ internal class ProjectionFrames(
 
     /** Only one capture may be pending. The AppFrames caller serializes calls. */
     @OptIn(ExperimentalCoroutinesApi::class)
-    suspend fun capture(width: Int, height: Int, densityDpi: Int, visible: Box): Bitmap? {
-        if (closed || width <= 0 || height <= 0 || densityDpi <= 0 ||
-            visible.left < 0 || visible.top < 0 || visible.right > width || visible.bottom > height ||
-            visible.right <= visible.left || visible.bottom <= visible.top || !prepare(width, height, densityDpi)
-        ) return null
-        val source = reader ?: return null
-        val target = display ?: return null
-        try {
-            while (true) (source.acquireLatestImage() ?: break).close()
-        } catch (_: IllegalStateException) {
-            return null
-        }
-        return withTimeoutOrNull(CAPTURE_TIMEOUT_MS) {
+    suspend fun capture(width: Int, height: Int, densityDpi: Int, visible: Box): Bitmap? =
+        withTimeoutOrNull(CAPTURE_TIMEOUT_MS) {
             suspendCancellableCoroutine { continuation ->
-                pending = continuation
-                source.setOnImageAvailableListener({ available ->
-                    if (pending !== continuation || !continuation.isActive) return@setOnImageAvailableListener
-                    val image = try { available.acquireLatestImage() } catch (_: IllegalStateException) { null }
-                    if (image != null) {
-                        available.setOnImageAvailableListener(null, null)
-                        if (pending === continuation) pending = null
-                        val bitmap = try {
-                            if (image.width == width && image.height == height) image.toBitmap(visible) else null
-                        } catch (_: IllegalStateException) {
-                            null
-                        } finally {
-                            image.close()
-                        }
-                        if (continuation.isActive) {
-                            continuation.resume(bitmap) { bitmap?.recycle() }
-                        } else bitmap?.recycle()
-                    }
-                }, handler)
                 continuation.invokeOnCancellation {
                     handler.post {
                         if (pending === continuation) {
                             pending = null
-                            if (!closed && reader === source) source.setOnImageAvailableListener(null, null)
+                            reader?.setOnImageAvailableListener(null, null)
                         }
                     }
                 }
-                // Reattaching requests a current composition even when the app is otherwise static.
-                try {
-                    target.setSurface(null)
-                    target.setSurface(source.surface)
-                } catch (_: IllegalStateException) {
-                    source.setOnImageAvailableListener(null, null)
-                    pending = null
-                    if (continuation.isActive) continuation.resume(null)
+                val posted = handler.post {
+                    if (!continuation.isActive) return@post
+                    if (closed || width <= 0 || height <= 0 || densityDpi <= 0 ||
+                        visible.left < 0 || visible.top < 0 || visible.right > width || visible.bottom > height ||
+                        visible.right <= visible.left || visible.bottom <= visible.top || !prepare(width, height, densityDpi)
+                    ) {
+                        continuation.resume(null)
+                        return@post
+                    }
+                    val source = requireNotNull(reader)
+                    val target = requireNotNull(display)
+                    try {
+                        while (true) (source.acquireLatestImage() ?: break).close()
+                    } catch (_: IllegalStateException) {
+                        continuation.resume(null)
+                        return@post
+                    }
+                    pending = continuation
+                    source.setOnImageAvailableListener({ available ->
+                        if (pending !== continuation || !continuation.isActive) return@setOnImageAvailableListener
+                        val image = try { available.acquireLatestImage() } catch (_: IllegalStateException) { null }
+                        if (image != null) {
+                            available.setOnImageAvailableListener(null, null)
+                            if (pending === continuation) pending = null
+                            val bitmap = try {
+                                if (image.width == width && image.height == height) image.toBitmap(visible) else null
+                            } catch (_: IllegalStateException) {
+                                null
+                            } finally {
+                                image.close()
+                            }
+                            continuation.resume(bitmap) { recycleOnHandler(handler, bitmap) }
+                        }
+                    }, handler)
+                    // Reattaching requests a current composition even when the app is otherwise static.
+                    try {
+                        target.setSurface(null)
+                        target.setSurface(source.surface)
+                    } catch (_: IllegalStateException) {
+                        source.setOnImageAvailableListener(null, null)
+                        pending = null
+                        if (continuation.isActive) continuation.resume(null)
+                    }
                 }
+                if (!posted && continuation.isActive) continuation.resume(null)
             }
         }
-    }
 
     private fun prepare(width: Int, height: Int, densityDpi: Int): Boolean {
         if (display != null && displayWidth == width && displayHeight == height && density == densityDpi) return true
@@ -156,6 +161,11 @@ internal class ProjectionFrames(
     }
 
     override fun close() {
+        if (Looper.myLooper() == handler.looper) closeOnVideo()
+        else if (!handler.post(::closeOnVideo)) closeOnVideo()
+    }
+
+    private fun closeOnVideo() {
         if (closed) return
         closed = true
         release()

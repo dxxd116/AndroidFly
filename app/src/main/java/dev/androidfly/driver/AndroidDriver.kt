@@ -4,6 +4,7 @@ package dev.androidfly.driver
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.ActivityOptions
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Intent
@@ -41,7 +42,17 @@ import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
 /** Accessibility backend. All calls, including the continuation after a gesture, use the main thread. */
-class AndroidDriver(private val service: AccessibilityService) : Driver {
+class AndroidDriver private constructor(
+    private val service: AccessibilityService,
+    private val liveGesture: LiveGestureAdmission,
+    internal val liveWindows: LiveWindows?,
+) : Driver {
+    constructor(service: AccessibilityService) : this(service, LiveGestureAdmission(), null)
+
+    /** The relaxed focus rule is confined to this Live request. Gesture admission stays shared. */
+    internal fun forLive(target: AppInfo) =
+        AndroidDriver(service, liveGesture, LiveWindows(service, target.packageName))
+
     private data class Launchable(val app: AppInfo, val component: ComponentName)
 
     private data class WindowRoot(
@@ -52,6 +63,9 @@ class AndroidDriver(private val service: AccessibilityService) : Driver {
         val obstacles: List<Box>,
         val root: AccessibilityNodeInfo,
         val keyboardVisible: Boolean,
+        val inputFocused: Boolean = true,
+        val above: List<LiveWindowInfo> = emptyList(),
+        val accessory: AccessibilityNodeInfo? = null,
     )
 
     private data class Capture(
@@ -61,8 +75,6 @@ class AndroidDriver(private val service: AccessibilityService) : Driver {
         val obstacles: List<Box>,
         val nodes: Map<Int, NodeRecord>,
     )
-
-    private val liveGesture = LiveGestureAdmission()
 
     /**
      * Android may finish an admitted gesture after its awaiting coroutine is cancelled.
@@ -108,6 +120,14 @@ class AndroidDriver(private val service: AccessibilityService) : Driver {
 
     /** Select the active application window; accessibility overlays and keyboards are not trees. */
     private fun foreground(): WindowRoot? {
+        if (liveWindows != null) {
+            val window = liveWindows.current() ?: return null
+            return WindowRoot(
+                window.info.id, window.root.packageName.toString(), window.info.displayId, window.info.bounds,
+                window.above.take(33).map { it.bounds }, window.root, window.above.any { it.kind == WindowKind.IME },
+                window.info.focused, window.above, window.accessory,
+            )
+        }
         val windows = service.windows
         val app = windows.asSequence()
             .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && (it.isActive || it.isFocused) }
@@ -144,7 +164,9 @@ class AndroidDriver(private val service: AccessibilityService) : Driver {
         var reads = 0
 
         fun visit(node: AccessibilityNodeInfo, parent: Int?, path: List<Int>, depth: Int) {
-            if (records.size >= MAX_NODES) {
+            // Only the exact verified and masked native toolbar is excluded. Keep the
+            // original child indexes in paths so reacquisition cannot hit a sibling.
+            if (node == window.accessory || records.size >= MAX_NODES) {
                 node.recycle()
                 return
             }
@@ -163,6 +185,7 @@ class AndroidDriver(private val service: AccessibilityService) : Driver {
         }
 
         visit(window.root, null, emptyList(), 0)
+        window.accessory?.recycle()
         return Capture(
             projectScreen(window.packageName, window.id, records).copy(keyboardVisible = window.keyboardVisible),
             window.displayId,
@@ -224,10 +247,13 @@ class AndroidDriver(private val service: AccessibilityService) : Driver {
     }
 
     /** Reacquire by path and compare the node itself once more immediately before acting. */
-    private fun reacquire(capture: Capture, record: NodeRecord): AccessibilityNodeInfo? {
+    private fun reacquire(capture: Capture, record: NodeRecord, needsFocus: Boolean = false): AccessibilityNodeInfo? {
         val window = foreground() ?: return null
-        if (window.id != capture.screen.windowId || window.packageName != capture.screen.packageName ||
-            window.bounds != capture.bounds
+        window.accessory?.recycle()
+        if (window.displayId != capture.displayId || window.id != capture.screen.windowId ||
+            window.packageName != capture.screen.packageName ||
+            window.bounds != capture.bounds || (needsFocus && !window.inputFocused) ||
+            coveredNode(record.bounds, window.above)
         ) {
             window.root.recycle()
             return null
@@ -249,6 +275,7 @@ class AndroidDriver(private val service: AccessibilityService) : Driver {
         expected: Screen,
         target: Element,
         typing: Boolean = false,
+        needsFocus: Boolean = typing,
         action: (AccessibilityNodeInfo) -> Execution,
     ): Execution {
         val current = capture() ?: return Execution.Stale
@@ -258,7 +285,7 @@ class AndroidDriver(private val service: AccessibilityService) : Driver {
         if (!target.enabled) return Execution.Failed("This control is disabled.")
         if (target.password) return Execution.Failed("Password fields cannot be controlled.")
         val record = current.nodes[target.id] ?: return Execution.Stale
-        val node = reacquire(current, record) ?: return Execution.Stale
+        val node = reacquire(current, record, needsFocus) ?: return Execution.Stale
         return try {
             action(node)
         } finally {
@@ -275,7 +302,8 @@ class AndroidDriver(private val service: AccessibilityService) : Driver {
                 val intent = Intent.makeMainActivity(app.component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 if (app.app.packageName == "com.android.settings") intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 try {
-                    service.startActivity(intent)
+                    if (liveWindows == null) service.startActivity(intent)
+                    else service.startActivity(intent, ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle())
                     Execution.Applied
                 } catch (_: ActivityNotFoundException) {
                     Execution.Failed("The app is no longer launchable.")
@@ -306,7 +334,7 @@ class AndroidDriver(private val service: AccessibilityService) : Driver {
                     }
                 }
             }
-            is Action.Submit -> onTarget(expected, action.target) { node ->
+            is Action.Submit -> onTarget(expected, action.target, needsFocus = true) { node ->
                 when {
                     !action.target.editable || !node.isFocused -> Execution.Failed("Focus an editable field first.")
                     Build.VERSION.SDK_INT < 30 -> Execution.Failed("Submitting from the keyboard needs Android 11 or later.")
@@ -321,6 +349,15 @@ class AndroidDriver(private val service: AccessibilityService) : Driver {
             Action.Back, Action.Home -> {
                 val current = capture()?.screen ?: return Execution.Stale
                 if (!sameWindow(expected, current)) return Execution.Stale
+                // Global navigation cannot be directed to an individual window or display.
+                if (liveWindows != null) {
+                    val window = liveWindows.current() ?: return Execution.Stale
+                    window.recycle()
+                    if (window.info.id != expected.windowId) return Execution.Stale
+                    if (window.externalFocus || !window.info.focused) {
+                        return Execution.Stale
+                    }
+                }
                 val global = if (action == Action.Back) AccessibilityService.GLOBAL_ACTION_BACK
                 else AccessibilityService.GLOBAL_ACTION_HOME
                 if (service.performGlobalAction(global)) Execution.Applied
@@ -356,6 +393,7 @@ class AndroidDriver(private val service: AccessibilityService) : Driver {
             if (swipe) lineTo(motion.endX.toFloat(), motion.endY.toFloat())
         }
         val gesture = GestureDescription.Builder()
+            .apply { if (Build.VERSION.SDK_INT >= 30) setDisplayId(Display.DEFAULT_DISPLAY) }
             .addStroke(GestureDescription.StrokeDescription(path, 0, if (swipe) GESTURE_DURATION_MS else TAP_DURATION_MS))
             .build()
         val completed = withTimeoutOrNull(GESTURE_TIMEOUT_MS) {
@@ -443,6 +481,7 @@ class AndroidDriver(private val service: AccessibilityService) : Driver {
             lineTo(swipe.endX, swipe.endY)
         }
         val gesture = GestureDescription.Builder()
+            .apply { if (Build.VERSION.SDK_INT >= 30) setDisplayId(Display.DEFAULT_DISPLAY) }
             .addStroke(GestureDescription.StrokeDescription(path, 0, GESTURE_DURATION_MS)).build()
         val completed = withTimeoutOrNull(GESTURE_TIMEOUT_MS) {
             suspendCancellableCoroutine { continuation ->
@@ -468,7 +507,9 @@ class AndroidDriver(private val service: AccessibilityService) : Driver {
 
     private fun focusedFieldStillCurrent(expected: Screen, target: Element, node: AccessibilityNodeInfo): Boolean {
         val window = foreground() ?: return false
-        val currentWindow = window.id == expected.windowId && window.packageName == expected.packageName
+        val currentWindow = window.id == expected.windowId && window.packageName == expected.packageName &&
+            window.inputFocused && !coveredNode(target.bounds, window.above)
+        window.accessory?.recycle()
         window.root.recycle()
         if (!currentWindow || !node.refresh() || !node.isFocused || !node.isEnabled ||
             node.isPassword || passwordInputType(node.inputType) || !node.isEditable

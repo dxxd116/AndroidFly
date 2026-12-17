@@ -33,7 +33,7 @@ internal class LiveTargetWindow(
 }
 
 /** Only Live has a user-selected package. Never use the virtual display as a source of content. */
-internal class LiveWindows(private val service: AccessibilityService, private val target: String) {
+internal class LiveWindows(private val service: AccessibilityService, private var target: String?) {
     private val display = service.getSystemService(WindowManager::class.java).defaultDisplay
     private val missing = LiveInterruption()
     private var selectedId: Int? = null
@@ -44,6 +44,17 @@ internal class LiveWindows(private val service: AccessibilityService, private va
         private set
     var accessoryMasked = false
         private set
+
+    /** Old node IDs and missing-tree timers belong to the previous target only. */
+    fun select(packageName: String) {
+        target = packageName
+        selectedId = null
+        missing.reset()
+        interrupted = true
+        muteWhileWaiting = true
+        accessoryMasked = false
+        lastState = ""
+    }
 
     fun waitForPrivatePrompt() {
         interrupted = true
@@ -58,6 +69,7 @@ internal class LiveWindows(private val service: AccessibilityService, private va
     }
 
     fun current(): LiveTargetWindow? {
+        val target = target ?: return null
         muteWhileWaiting = false
         accessoryMasked = false
         if (!display.isValid || display.displayId != Display.DEFAULT_DISPLAY || display.state != Display.STATE_ON) {
@@ -91,9 +103,15 @@ internal class LiveWindows(private val service: AccessibilityService, private va
                 return unavailable("waiting for selected phone app",
                     temporary = service.packageManager.getLaunchIntentForPackage(target) != null)
             }
-            if (root.windowId != choice.id || actual == null || (choice.externalFocus && !root.isVisibleToUser)) {
+            val rootVisible = root.isVisibleToUser
+            if (!selected.acceptsRoot(target, root.windowId, actual, rootVisible, choice.externalFocus)) {
+                val reason = when {
+                    root.windowId != selected.id -> "phone root window ID changed"
+                    actual == null -> "phone root package unavailable"
+                    else -> "phone root hidden with external focus, focused=${selected.focused}, active=${selected.active}"
+                }
                 root.recycle()
-                return unavailable("phone window changing", temporary = true)
+                return unavailable(reason, temporary = true)
             }
             selectedId = choice.id
             val above = info.filter { it.displayId == Display.DEFAULT_DISPLAY && it.layer > selected.layer }.toMutableList()
@@ -126,8 +144,8 @@ internal class LiveWindows(private val service: AccessibilityService, private va
             interrupted = false
             accessoryMasked = accessory != null
             report("phone target verified, focused=${selected.focused}, active=${selected.active}, " +
-                "externalFocus=${choice.externalFocus}, keyboard=${above.any { it.kind == WindowKind.IME }}, " +
-                "autofillMasked=${accessory != null}")
+                "externalFocus=${choice.externalFocus}, rootVisible=$rootVisible, keyboard=${above.any { it.kind == WindowKind.IME }}, " +
+                "autofillMasked=${accessory != null}, children=${root.childCount > 0}")
             return LiveTargetWindow(selected, above, root, choice.externalFocus, accessory)
         } finally {
             windows.forEach { it.recycle() }

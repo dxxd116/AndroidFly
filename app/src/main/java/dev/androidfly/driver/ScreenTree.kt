@@ -24,9 +24,38 @@ internal data class NodeRecord(
     val canSubmit: Boolean,
     val childCount: Int,
     val tab: Boolean = false,
+    val widget: String? = null,
 )
 
 private const val MAX_LABELS_PER_ELEMENT = 20
+
+/** Only expose compact names for known Android framework view classes. */
+internal fun frameworkWidget(className: CharSequence?): String? {
+    val name = className?.toString() ?: return null
+    val split = name.lastIndexOf('.')
+    if (split < 0) return null
+    val family = name.substring(0, split)
+    val simple = name.substring(split + 1)
+    return simple.takeIf { it in FRAMEWORK_WIDGETS[family].orEmpty() }
+}
+
+private val FRAMEWORK_WIDGETS = mapOf(
+    "android.view" to setOf("View", "ViewGroup", "SurfaceView", "TextureView"),
+    "android.webkit" to setOf("WebView"),
+    "android.widget" to setOf(
+        "AbsoluteLayout", "AbsListView", "AbsSeekBar", "AbsSpinner", "ActionMenuView", "AdapterView",
+        "AdapterViewAnimator", "AdapterViewFlipper", "AnalogClock", "AutoCompleteTextView", "Button",
+        "CalendarView", "CheckBox", "CheckedTextView", "Chronometer", "CompoundButton", "DatePicker",
+        "DialerFilter", "DigitalClock", "EditText", "ExpandableListView", "FrameLayout", "Gallery",
+        "GridLayout", "GridView", "HorizontalScrollView", "ImageButton", "ImageSwitcher", "ImageView",
+        "LinearLayout", "ListView", "MediaController", "MultiAutoCompleteTextView", "NumberPicker",
+        "ProgressBar", "QuickContactBadge", "RadioButton", "RadioGroup", "RatingBar", "RelativeLayout",
+        "ScrollView", "SearchView", "SeekBar", "SlidingDrawer", "Space", "Spinner", "StackView", "Switch",
+        "TabHost", "TabWidget", "TableLayout", "TableRow", "TextClock", "TextSwitcher", "TextView",
+        "TimePicker", "ToggleButton", "Toolbar", "TwoLineListItem", "VideoView", "ViewAnimator",
+        "ViewFlipper", "ViewSwitcher", "ZoomButton", "ZoomControls",
+    ),
+)
 
 /**
  * Fold passive child labels into their nearest clickable owner. Interactive children remain
@@ -34,6 +63,17 @@ private const val MAX_LABELS_PER_ELEMENT = 20
  */
 internal fun projectScreen(packageName: String, windowId: Int, nodes: List<NodeRecord>): Screen {
     val byId = nodes.associateBy { it.id }
+    val privateDescendants = mutableSetOf<Int>()
+    for (node in nodes) {
+        var parent = node.parentId?.let(byId::get)
+        while (parent != null) {
+            if (parent.password || parent.editable) {
+                privateDescendants += node.id
+                break
+            }
+            parent = parent.parentId?.let(byId::get)
+        }
+    }
     val privateAncestors = mutableSetOf<Int>()
     val privateValues = mutableMapOf<Int, MutableList<String>>()
     for (node in nodes) {
@@ -51,7 +91,7 @@ internal fun projectScreen(packageName: String, windowId: Int, nodes: List<NodeR
 
     val labelsByOwner = mutableMapOf<Int, MutableList<String>>()
     for (node in nodes) {
-        if (!node.visible || node.password) continue
+        if (!node.visible || node.password || node.id in privateDescendants) continue
         // An accessibility container can itself expose a merged version of a child's value.
         val labels = if (node.id in privateAncestors && !node.editable) emptyList() else node.labels
         if (labels.isEmpty()) continue
@@ -101,15 +141,27 @@ internal fun projectScreen(packageName: String, windowId: Int, nodes: List<NodeR
         }
     }
 
-    val elements = nodes.mapNotNull { node ->
-        if (!node.visible) return@mapNotNull null
-        val labels = labelsByOwner[node.id].orEmpty().toList()
-        if (labels.isEmpty() && !node.clickable && !node.editable && !node.focused && !node.scrollable && !node.password) {
-            return@mapNotNull null
+    val retained = nodes.asSequence().filter { node ->
+        node.visible && node.id !in privateDescendants &&
+            (labelsByOwner[node.id].orEmpty().isNotEmpty() || node.clickable || node.editable ||
+                node.focused || node.scrollable || node.password)
+    }.mapTo(hashSetOf()) { it.id }
+    // Preserve visible grouping ancestors only when they contain useful retained
+    // content. An empty hierarchy must not become a set of actionable controls.
+    for (id in retained.toList()) {
+        var parent = byId[id]?.parentId?.let(byId::get)
+        while (parent != null) {
+            if (parent.visible && parent.childCount > 0 && parent.id !in privateDescendants &&
+                !parent.editable && !parent.password
+            ) retained += parent.id
+            parent = parent.parentId?.let(byId::get)
         }
+    }
+    val elements = nodes.mapNotNull { node ->
+        if (node.id !in retained) return@mapNotNull null
         Element(
             id = node.id,
-            labels = labels,
+            labels = labelsByOwner[node.id].orEmpty().toList(),
             bounds = node.bounds,
             clickable = node.clickable,
             editable = node.editable,
@@ -122,9 +174,15 @@ internal fun projectScreen(packageName: String, windowId: Int, nodes: List<NodeR
             value = if (node.editable && !node.password) node.value else null,
             canSubmit = node.canSubmit,
             tab = node.tab,
+            widget = node.widget,
         )
     }
-    return Screen(packageName, elements, windowId)
+    val hierarchy = elements.map { element ->
+        var parent = byId.getValue(element.id).parentId
+        while (parent != null && parent !in retained) parent = byId[parent]?.parentId
+        element.copy(parentId = parent)
+    }
+    return Screen(packageName, hierarchy, windowId)
 }
 
 internal fun sameWindow(expected: Screen, current: Screen): Boolean =

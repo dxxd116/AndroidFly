@@ -50,6 +50,14 @@
             android:taskAffinity="dev.androidfly.command"
             android:theme="@style/Theme.AndroidFly.Command"
             android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".LiveAppActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity="dev.androidfly.livepicker"
+            android:theme="@style/Theme.AndroidFly.Command"
+            android:windowSoftInputMode="adjustResize" />
         <service
             android:name=".live.LiveForegroundService"
             android:exported="false"

@@ -253,7 +253,7 @@ internal fun ProviderScreen(
             Note("Only api.openai.com receives the key. Testing opens a separate session without saving a new key or sharing audio or screen content. API charges may apply.")
         } else {
             if (profile.useUsb) Note("Your paired Mac sets up each call with OpenAI. Audio and commands travel directly over WebRTC.")
-            Note("Reviewed tasks share your instruction, launchable app names and filtered screen labels after approval. Live shares images and controls from the chosen app. Speaking streams audio to the selected provider. A connection test opens a session without sending audio or screen content. Provider charges may apply.")
+            Note("Reviewed tasks share your instruction, launchable app names and filtered screen labels after approval. Live sends available app names so the model can choose an app, then shares its images and controls. Microphone audio streams while listening. A connection test opens a session without sending audio or screen content. Provider charges may apply.")
         }
         error?.let { message ->
             val requester = remember { BringIntoViewRequester() }

@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
@@ -62,6 +63,8 @@ import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import dev.androidfly.FlyService
+import dev.androidfly.engine.Box as ScreenBox
+import dev.androidfly.engine.LiveReview
 import dev.androidfly.engine.Phase
 import dev.androidfly.engine.TaskState
 import kotlin.math.roundToInt
@@ -110,7 +113,9 @@ internal class FloatingControls(private val service: FlyService) : SavedStateReg
     ).apply { gravity = Gravity.TOP or Gravity.START }
     private var attached = false
     private var marking = false
-    private var dragged = false
+    // A review may be much taller than the listening bar. Keep the user's
+    // preferred position separate from the temporary position that fits.
+    private var draggedTop: Int? = null
 
     init {
         savedState.performAttach()
@@ -118,6 +123,17 @@ internal class FloatingControls(private val service: FlyService) : SavedStateReg
         lifecycle.currentState = Lifecycle.State.RESUMED
         toolbar.setViewTreeLifecycleOwner(this)
         toolbar.setViewTreeSavedStateRegistryOwner(this)
+        toolbar.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if (bottom - top != oldBottom - oldTop) toolbar.post {
+                val state = current ?: return@post
+                if (!attached || state.liveDetail == null) return@post
+                val y = liveTop(state)
+                if (params.y != y) {
+                    params.y = y
+                    manager.updateViewLayout(toolbar, params)
+                }
+            }
+        }
         content.setContent {
             FlyTheme {
                 current?.let { FlyBar(it, service, ::drag) }
@@ -127,14 +143,22 @@ internal class FloatingControls(private val service: FlyService) : SavedStateReg
 
     private fun drag(dx: Float, dy: Float) {
         if (!attached) return
-        dragged = true
         params.x = (params.x + dx.roundToInt()).coerceIn(0, (metrics.widthPixels - toolbar.width).coerceAtLeast(0))
         params.y = (params.y + dy.roundToInt()).coerceIn(dp(30), (metrics.heightPixels - toolbar.height - dp(32)).coerceAtLeast(dp(30)))
+        draggedTop = params.y
         manager.updateViewLayout(toolbar, params)
     }
 
+    private fun liveTop(state: TaskState): Int {
+        val preferred = draggedTop ?: dp(52)
+        return liveBarTop(
+            ScreenBox(params.x, preferred, params.x + params.width, preferred + toolbar.height),
+            dp(30), metrics.heightPixels - dp(32), dp(18), state.liveTarget,
+        )
+    }
+
     fun reposition() {
-        dragged = false
+        if (current?.liveDetail == null) draggedTop = null
         render(current)
     }
 
@@ -162,16 +186,23 @@ internal class FloatingControls(private val service: FlyService) : SavedStateReg
         }
         val pinned = value.phase == Phase.IDLE
         val width = if (pinned) dp(54) else minOf(metrics.widthPixels - dp(20), dp(418))
-        if (old?.phase == Phase.IDLE != pinned || old == null || old.review != value.review) dragged = false
+        val live = value.liveDetail != null
+        if (old == null || (old.phase == Phase.IDLE) != pinned ||
+            (old.liveDetail != null) != live || (!live && old.review != value.review)
+        ) draggedTop = null
         params.width = width
-        if (!dragged) {
-            params.x = if (pinned) metrics.widthPixels - width - dp(12) else (metrics.widthPixels - width) / 2
-            params.y = when {
-                pinned -> metrics.heightPixels / 3
-                target != null && target.top < dp(175) && target.bottom < metrics.heightPixels - dp(180) ->
-                    (target.bottom + dp(18)).coerceAtMost(metrics.heightPixels / 2)
-                else -> dp(52)
-            }
+        params.x = when {
+            draggedTop != null -> params.x.coerceIn(0, (metrics.widthPixels - width).coerceAtLeast(0))
+            pinned -> metrics.widthPixels - width - dp(12)
+            else -> (metrics.widthPixels - width) / 2
+        }
+        params.y = when {
+            live -> liveTop(value)
+            draggedTop != null -> params.y
+            pinned -> metrics.heightPixels / 3
+            target != null && target.top < dp(175) && target.bottom < metrics.heightPixels - dp(180) ->
+                (target.bottom + dp(18)).coerceAtMost(metrics.heightPixels / 2)
+            else -> dp(52)
         }
         if (attached) manager.updateViewLayout(toolbar, params) else manager.addView(toolbar, params)
         attached = true
@@ -187,6 +218,7 @@ internal class FloatingControls(private val service: FlyService) : SavedStateReg
 @Composable
 private fun FlyBar(state: TaskState, service: FlyService, drag: (Float, Float) -> Unit) {
     val phase = state.phase
+    val sendReview = state.liveReview == LiveReview.SEND
     val idle = phase == Phase.IDLE
     val paused = phase == Phase.PAUSED
     val running = phase == Phase.RUNNING
@@ -223,23 +255,30 @@ private fun FlyBar(state: TaskState, service: FlyService, drag: (Float, Float) -
                         Column {
                             Text(when (phase) {
                                 Phase.PAUSED -> if (state.liveDetail != null) state.message else "Paused"
-                                Phase.REVIEW -> if (state.asksToShare) "Share with provider?" else "Review this step"
+                                Phase.REVIEW -> when {
+                                    sendReview -> "Send this message?"
+                                    state.asksToShare -> "Share with provider?"
+                                    else -> "Review this step"
+                                }
                                 Phase.DONE -> if (state.message.length > 50) "Done" else state.message
                                 Phase.ASKING -> if (state.liveDetail != null) "Answer by voice" else "Your input is needed"
                                 Phase.FAILED -> "Needs attention"
                                 else -> state.message
                             }, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = tint, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             if (paused || running || state.liveDetail != null) Text(state.liveDetail ?: if (paused) state.message else "Step ${state.steps.size + 1}",
-                                fontSize = 11.sp, color = Color(0xFFC0C9EB), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                fontSize = 11.sp, color = Color(0xFFC0C9EB),
+                                maxLines = if (state.liveReview != null) 2 else 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
-                    if ((running || paused) && !service.checkingAccess) IconButton(onClick = if (paused) service::resume else service::pause) {
+                    val liveWaiting = state.liveDetail != null && (phase == Phase.ASKING || phase == Phase.REVIEW)
+                    LiveAppSwitchButton(service.canSwitchLiveApp, service::showLiveApps)
+                    if ((running || paused || liveWaiting) && !service.checkingAccess) IconButton(onClick = if (paused) service::resume else service::pause) {
                         Icon(if (paused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause, if (paused) "Resume" else "Pause")
                     }
                     if (phase != Phase.REVIEW && state.liveDetail == null) IconButton(onClick = service::showComposer) {
                         Icon(Icons.Rounded.Edit, if (phase == Phase.ASKING) "Reply" else "New instruction", Modifier.size(20.dp))
                     }
-                    if (phase != Phase.REVIEW) IconButton(onClick = if (phase.active) service::stop else service::clear) {
+                    if (phase != Phase.REVIEW || sendReview) IconButton(onClick = if (phase.active) service::stop else service::clear) {
                         if (phase.active) Box(
                             Modifier.size(36.dp).background(Color(0xFF713249), CircleShape),
                             contentAlignment = Alignment.Center,
@@ -255,7 +294,7 @@ private fun FlyBar(state: TaskState, service: FlyService, drag: (Float, Float) -
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                             .heightIn(max = 136.dp).verticalScroll(rememberScrollState()))
                 }
-                if (phase == Phase.REVIEW || (phase == Phase.ASKING && state.liveDetail == null)) {
+                if ((phase == Phase.REVIEW && !sendReview) || (phase == Phase.ASKING && state.liveDetail == null)) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.End) {
                         if (phase == Phase.REVIEW) {
                             TextButton(onClick = service::stop) { Text("Stop", color = Color(0xFFFFC0C9)) }
@@ -272,6 +311,17 @@ private fun FlyBar(state: TaskState, service: FlyService, drag: (Float, Float) -
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+internal fun LiveAppSwitchButton(available: Boolean, onClick: () -> Unit) {
+    if (!available) return
+    IconButton(onClick = onClick, modifier = Modifier.semantics { contentDescription = "Switch app" }) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(Icons.Rounded.Apps, null, Modifier.size(20.dp))
+            Text("Apps", fontSize = 10.sp, lineHeight = 11.sp, maxLines = 1)
         }
     }
 }

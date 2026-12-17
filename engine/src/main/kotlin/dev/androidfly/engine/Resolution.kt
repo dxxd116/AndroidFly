@@ -25,10 +25,17 @@ private val appAliases = listOf(
     setOf("chrome", "谷歌浏览器", "com.android.chrome"),
     setOf("maps", "google maps", "谷歌地图", "com.google.android.apps.maps"),
     setOf("photos", "google photos", "谷歌相册", "com.google.android.apps.photos"),
-    setOf("wechat", "微信", "com.tencent.mm"),
+    setOf("wechat", "we chat", "微信", "com.tencent.mm"),
     setOf("douyin", "抖音", "com.ss.android.ugc.aweme"),
     setOf("kuaishou", "快手", "com.smile.gifmaker"),
 )
+
+/** Launcher aliases for one installed app, with package identity taking precedence. */
+internal fun appAliasesFor(app: AppInfo): Set<String> {
+    val packageName = app.packageName.key()
+    return appAliases.firstOrNull { packageName in it }
+        ?: appAliases.firstOrNull { app.name.key() in it }.orEmpty()
+}
 
 private val labelAliases = listOf(
     setOf("display", "display & touch", "display and touch", "显示", "显示与触控", "显示和触控", "显示与亮度"),

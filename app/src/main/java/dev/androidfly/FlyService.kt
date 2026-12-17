@@ -20,10 +20,13 @@ import dev.androidfly.engine.Phase
 import dev.androidfly.engine.Task
 import dev.androidfly.engine.TaskRunner
 import dev.androidfly.engine.TaskState
+import dev.androidfly.engine.live.LiveRecovery
 import dev.androidfly.live.LiveForegroundService
 import dev.androidfly.live.LiveLaunch
 import dev.androidfly.live.checkLiveAccess
 import dev.androidfly.ui.FloatingControls
+import java.io.FileDescriptor
+import java.io.PrintWriter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,6 +39,11 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+
+/** In-process chooser identity, invalidated on dismissal or whenever the Live call ends. */
+internal class LivePicker(val target: AppInfo?, val apps: List<AppInfo>) {
+    var shown = false
+}
 
 class FlyService : AccessibilityService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -50,9 +58,22 @@ class FlyService : AccessibilityService() {
     val state = visible.asStateFlow()
     private var pendingLive: LiveLaunch? = null
     private var live: LiveForegroundService? = null
+    private val picker = MutableStateFlow<LivePicker?>(null)
+    internal val livePicker = picker.asStateFlow()
+    internal val canSwitchLiveApp get() = live?.canSwitchApp == true
     private var accessCheck: Job? = null
     internal val checkingAccess get() = accessCheck != null
-    private var expandedChromeTree = false
+    private var addedLiveFlags = 0
+    // Only fixed categories from the most recent call, retained in this process.
+    internal enum class Input { TAP, TYPE, BACK, GESTURE, WEBSITE, SWITCH_APP, RETURN_APP }
+    internal var lastLiveInput: Input? = null
+    internal var lastRecovery: LiveRecovery? = null
+
+    override fun dump(fd: FileDescriptor, writer: PrintWriter, args: Array<out String>) {
+        val state = visible.value
+        writer.println("live=${live != null} phase=${state.phase} verified=${state.steps.size}" +
+            " lastLiveInput=$lastLiveInput lastRecovery=$lastRecovery")
+    }
 
     internal fun unlocked() = power.isInteractive && !keyguard.isKeyguardLocked
 
@@ -81,9 +102,9 @@ class FlyService : AccessibilityService() {
         fly.service.value = this
         scope.launch {
             var lastResult: TaskState? = null
-            combine(state, fly.preferences, fly.composing, available) { current, prefs, composing, awake ->
+            combine(state, fly.preferences, fly.composing, available, livePicker) { current, prefs, composing, awake, choosing ->
                 when {
-                    composing || !awake -> null
+                    composing || !awake || choosing != null -> null
                     current.phase == Phase.IDLE || current === lastResult -> if (prefs.pinned) TaskState() else null
                     else -> current
                 }
@@ -98,21 +119,22 @@ class FlyService : AccessibilityService() {
         }
     }
 
-    // The default accessibility tree can flatten Chrome's native toolbar into its
-    // buttons. Request the containing views only while checking/controlling Chrome.
-    private fun chromeTree(target: AppInfo?) {
+    // Local checks never request the input connection. Restore only bits added by Live.
+    internal fun configureLiveTree(target: AppInfo?) {
         if (Build.VERSION.SDK_INT < 34) return
-        val include = AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
-        if (target?.packageName == "com.android.chrome") {
-            val info = serviceInfo
-            if (info.flags and include == 0) {
-                info.flags = info.flags or include
-                serviceInfo = info
-                expandedChromeTree = true
-            }
-        } else if (expandedChromeTree) {
-            expandedChromeTree = false
-            serviceInfo = serviceInfo.apply { flags = flags and include.inv() }
+        // Only Chrome's native address verification uses the expanded browser hierarchy.
+        // Respect other apps' hidden subtrees. Request input only during a selected Live session.
+        val flags = when {
+            target?.packageName == "com.android.chrome" -> AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+            target != null && live != null -> AccessibilityServiceInfo.FLAG_INPUT_METHOD_EDITOR
+            else -> 0
+        }
+        val info = serviceInfo
+        val initial = info.flags and addedLiveFlags.inv()
+        addedLiveFlags = flags and initial.inv()
+        if (info.flags != (initial or flags)) {
+            info.flags = initial or flags
+            serviceInfo = info
         }
     }
 
@@ -123,12 +145,12 @@ class FlyService : AccessibilityService() {
         available.value = true
         assisted = false
         val check = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
-            chromeTree(target)
+            configureLiveTree(target)
             checkLiveAccess(target) { visible.value = it }
         }
         accessCheck = check
         check.invokeOnCompletion {
-            chromeTree(null)
+            configureLiveTree(null)
             accessCheck = null
             if (visible.value.phase.active) visible.value = TaskState()
         }
@@ -145,7 +167,7 @@ class FlyService : AccessibilityService() {
         available.value = true
         assisted = true
         pendingLive = request
-        visible.value = TaskState(Phase.RUNNING, "Opening " + request.target.name, liveDetail = "Live · Microphone off")
+        visible.value = TaskState(Phase.RUNNING, "Starting Live…", liveDetail = "Live · Microphone off")
         val intent = Intent(this, LiveForegroundService::class.java).putExtra(LiveForegroundService.SESSION, request.id)
         try {
             startForegroundService(intent)
@@ -165,7 +187,9 @@ class FlyService : AccessibilityService() {
         val request = pendingLive?.takeIf { it.id == id } ?: return null
         pendingLive = null
         live = host
-        chromeTree(request.target)
+        lastLiveInput = null
+        lastRecovery = null
+        configureLiveTree(null)
         return request
     }
 
@@ -175,7 +199,8 @@ class FlyService : AccessibilityService() {
 
     internal fun liveEnded(host: LiveForegroundService) {
         if (live === host) {
-            chromeTree(null)
+            picker.value = null
+            configureLiveTree(null)
             live = null
         }
     }
@@ -231,7 +256,7 @@ class FlyService : AccessibilityService() {
         scope.launch {
             fly.composing.first { !it }
             if (state.value !== waiting) return@launch
-            if (reply == null) runner.resume() else runner.answer(reply)
+            if (reply == null) resume() else runner.answer(reply)
         }
     }
 
@@ -239,6 +264,33 @@ class FlyService : AccessibilityService() {
         if (!unlocked()) return
         pause()
         startActivity(Intent(this, CommandActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
+    internal fun showLiveApps() {
+        val host = live ?: return
+        val selected = host.currentApp
+        if (!unlocked() || !host.canSwitchApp || picker.value != null) return
+        host.pause()
+        val pending = LivePicker(selected, host.apps)
+        picker.value = pending
+        startActivity(Intent(this, LiveAppActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            android.app.ActivityOptions.makeBasic().setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY).toBundle())
+        // Some phones suppress an activity launch from an overlay. Never strand the
+        // user without the paused bar if the chooser did not actually appear.
+        scope.launch {
+            delay(5_000)
+            if (!pending.shown) dismissLivePicker(pending)
+        }
+    }
+
+    internal fun dismissLivePicker(pending: LivePicker) {
+        if (picker.value === pending) picker.value = null
+    }
+
+    internal fun chooseLiveApp(pending: LivePicker, app: AppInfo) {
+        if (picker.value !== pending || !unlocked()) return
+        picker.value = null
+        live?.switchApp(app)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {

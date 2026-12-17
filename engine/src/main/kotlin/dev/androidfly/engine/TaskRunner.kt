@@ -29,7 +29,13 @@ data class TaskState(
     val review: String? = null,
     val asksToShare: Boolean = false,
     val liveDetail: String? = null,
+    /** Pending action in screen pixels. Keep the toolbar clear without drawing an outline. */
+    val liveTarget: Box? = null,
+    /** Live reviews only. An approval applies to the exact step shown. */
+    val liveReview: LiveReview? = null,
 )
+
+enum class LiveReview { TOUCH, NAVIGATION, SEND }
 
 sealed interface Task {
     data class Local(val commands: List<Step>) : Task

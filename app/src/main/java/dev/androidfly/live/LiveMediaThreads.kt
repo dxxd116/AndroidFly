@@ -2,6 +2,7 @@ package dev.androidfly.live
 
 import android.os.Handler
 import android.os.HandlerThread
+import dev.androidfly.engine.live.LiveAppRequest
 import dev.androidfly.engine.live.LiveModel
 import dev.androidfly.engine.live.LiveObservation
 import dev.androidfly.engine.live.SpeechSignal
@@ -40,6 +41,12 @@ internal class LiveMediaThreads : AutoCloseable {
 
         override suspend fun confirmStop(itemId: String) =
             withContext(speechDispatcher) { requireNotNull(adapter).confirmStop(itemId) }
+
+        override suspend fun reviewReply(itemId: String, transcript: String, sending: Boolean) =
+            withContext(speechDispatcher) { requireNotNull(adapter).reviewReply(itemId, transcript, sending) }
+
+        override suspend fun chooseApp(input: LiveAppRequest) =
+            withContext(speechDispatcher) { requireNotNull(adapter).chooseApp(input) }
 
         override suspend fun decide(input: LiveObservation) =
             withContext(speechDispatcher) { requireNotNull(adapter).decide(input) }

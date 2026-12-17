@@ -25,6 +25,7 @@ import dev.androidfly.driver.WindowKind
 import dev.androidfly.engine.Box
 import dev.androidfly.engine.Screen
 import dev.androidfly.engine.live.LiveFrame
+import dev.androidfly.engine.live.EditorProof
 import dev.androidfly.engine.restricted
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executor
@@ -44,7 +45,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Produces in-memory images of the active, user-selected application window.
+ * Produces in-memory images of the active application window selected for Live.
  * The caller owns the target selection, disclosure, and stopping the session.
  */
 internal class AppFrames(
@@ -55,6 +56,7 @@ internal class AppFrames(
     private val onRevoked: () -> Unit,
 ) : AutoCloseable {
     private val windows = requireNotNull(driver.liveWindows)
+    val chat = VisualChat(service, driver)
     private val mutex = Mutex()
     private val main = Handler(Looper.getMainLooper())
     private val videoDispatcher = video.asCoroutineDispatcher("AndroidFly video")
@@ -105,9 +107,15 @@ internal class AppFrames(
                     }
                 } else windowSource(raw.width, raw.height, before.bounds, before.visible)
                 if (source == null) false to null else {
-                    val masked = sensitiveAreas(screen, before.obstacles + before.systemBars, before.visible,
-                        ceil(12f * before.density).toInt())
-                    true to encodeFrame(raw, source, before.visible, masked, before.obstacles)
+                    val covered = before.obstacles + before.systemBars
+                    val visual = if (projected == null && Build.VERSION.SDK_INT >= 34 &&
+                        screen.elements.none { it.clickable || it.password || it.editable || it.labels.isNotEmpty() }
+                    ) {
+                        chat.recognize(raw, source, screen, before.visible, covered, before.imeTop, before.inputFocused)
+                    } else null
+                    val redactions = listOfNotNull(visual?.mask)
+                    val masked = sensitiveAreas(screen, covered + redactions, before.visible, ceil(12f * before.density).toInt())
+                    true to encodeFrame(raw, source, before.visible, masked, before.obstacles, visual?.proof, redactions)
                 }
             }
             if (!aligned) {
@@ -158,6 +166,8 @@ internal class AppFrames(
         return WindowSnapshot(
             bounds, visible, obstacles.sortedWith(compareBy({ it.left }, { it.top }, { it.right }, { it.bottom })),
             systemBars(display), display.widthPixels, display.heightPixels, display.densityDpi, display.density,
+            active.above.singleOrNull { it.kind == WindowKind.IME }?.bounds?.top,
+            active.info.focused && active.info.active,
         )
     }
 
@@ -267,6 +277,7 @@ internal class AppFrames(
     override fun close() {
         if (closed) return
         closed = true
+        chat.close()
         projected?.close()
     }
 
@@ -297,6 +308,8 @@ private data class WindowSnapshot(
     val displayHeight: Int,
     val densityDpi: Int,
     val density: Float,
+    val imeTop: Int?,
+    val inputFocused: Boolean,
 )
 
 private fun area(box: Box) = (box.right - box.left).toLong() * (box.bottom - box.top)
@@ -335,6 +348,7 @@ internal fun sensitiveAreas(screen: Screen, obscured: List<Box>, bounds: Box, pa
 /** JPEG and signature only exist in memory. The output coordinates describe the visible window. */
 internal fun encodeFrame(
     source: Bitmap, sourceRect: Rect, bounds: Box, masked: List<Box>, obscured: List<Box> = emptyList(),
+    editor: EditorProof? = null, redactedAreas: List<Box> = emptyList(),
 ): LiveFrame? {
     val width = bounds.right - bounds.left
     val height = bounds.bottom - bounds.top
@@ -370,7 +384,7 @@ internal fun encodeFrame(
                     }
                     // A fully black projection can be a protected window. It is not actionable.
                     if (signature.all { (it.toInt() and 0xff) <= 1 }) return null
-                    return LiveFrame(output.toByteArray(), bounds, bitmap.width, bitmap.height, signature, obscured)
+                    return LiveFrame(output.toByteArray(), bounds, bitmap.width, bitmap.height, signature, obscured, editor, redactedAreas)
                 }
             }
             if (max(bitmap.width, bitmap.height) <= MIN_FRAME_EDGE) return null

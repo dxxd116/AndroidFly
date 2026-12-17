@@ -51,6 +51,24 @@ private val genericLabels = setOf(
     "按钮", "图标", "控件", "这里", "点击这里", "下一步", "完成", "是", "否", "好", "好的",
 )
 
+// Offer a single literal website from the current request. The provider selects a
+// menu item and cannot supply a URL, a different app, or data from a web page.
+private val website = Regex(
+    """(?i)(?:^|[\s，。！？、：\u3400-\u9fff])[("'“‘]?(?:https://)?""" +
+        """((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.|\s+dot\s+))+[a-z]{2,63})/?""" +
+        """(?=[\s)"'”’，。！？、,]|[.!?](?:\s|$)|$)""",
+)
+private val spokenDot = Regex("""\s+dot\s+""")
+internal const val OPEN_WEBSITE_TITLE = "Open requested website"
+
+internal fun requestedWebsite(target: AppInfo, goal: String): LiveOperation.OpenWebsite? {
+    if (target.packageName != "com.android.chrome") return null
+    val raw = website.findAll(goal).singleOrNull()?.groupValues?.get(1) ?: return null
+    val host = raw.lowercase().replace(spokenDot, ".")
+    if (host.length > 253 || host.any { it !in 'a'..'z' && it !in '0'..'9' && it != '-' && it != '.' }) return null
+    return LiveOperation.OpenWebsite(host)
+}
+
 /** Each reason remains a restriction until a fresh screen passes the same check. */
 enum class LiveScreenRestriction(val message: String) {
     WINDOW_CHANGED("The selected app is no longer the active window."),
@@ -95,13 +113,16 @@ fun liveScreenBlock(target: AppInfo, screen: Screen): String? = liveScreenRestri
  * window bounds and cannot bypass the same local checks applied to named controls.
  * The caller still rechecks the window, content and unobscured target immediately before input.
  */
-fun liveGate(target: AppInfo, goal: String, screen: Screen, bounds: Box, decision: LiveDecision): LiveGate {
+fun liveGate(
+    target: AppInfo, goal: String, screen: Screen, bounds: Box, decision: LiveDecision,
+    draft: ChatBinding? = null, editor: EditorProof? = null,
+): LiveGate {
     liveScreenBlock(target, screen)?.let { return LiveGate.Block(it) }
     if (!bounds.valid()) return LiveGate.Block("The selected app window is unavailable.")
 
     fun findElement(id: Int): Element? = screen.elements.singleOrNull { it.id == id }
 
-    fun tap(element: Element): LiveGate {
+    fun tap(element: Element, point: LiveOperation.Gesture? = null): LiveGate {
         if (!element.enabled || element.password || (!element.clickable && !element.editable)) {
             return LiveGate.Block("That control is unavailable.")
         }
@@ -110,21 +131,42 @@ fun liveGate(target: AppInfo, goal: String, screen: Screen, bounds: Box, decisio
             return LiveGate.Block("That tap conflicts with the instruction.")
         }
         val action = Action.Tap(element)
+        val send = element.labels.any { it.trim().equals("Send", true) || it.trim() == "发送" }
+        if (send && (draft != null || chatComposer(screen, bounds) != null)) {
+            if (draft == null || !draft.permits(editor?.verificationScreen ?: screen, action)) {
+                return LiveGate.Block("I couldn’t verify the chat and draft. Nothing was sent.")
+            }
+            return LiveGate.Permit(
+                LiveOperation.Semantic(action, draft, point), "Send message",
+                "To " + draft.recipient + "\n“" + draft.text + "”", voiceReview = true,
+            )
+        }
+        if (draft != null) return LiveGate.Block("The Send control changed. Nothing was sent.")
         val title = tapTitle(element)
+        var voiceReview = false
         val review = when (val gate = guard(screen, action, model = false)) {
             is Gate.Manual -> return LiveGate.Block(gate.reason)
             is Gate.Review -> "Allow this step? $title. It may change or send information."
             Gate.Proceed -> when {
                 element.labels.any { additionalSensitiveAction.containsMatchIn(it.safetyKey()) } ->
                     "Allow this step? $title. It may change or send information."
-                !element.hasReliableLabel() -> "Allow this tap? The control could not be identified reliably."
+                !element.hasReliableLabel() -> {
+                    voiceReview = screen.elements.none { it.editable && !it.value.isNullOrEmpty() }
+                    "Allow this tap? The control could not be identified reliably."
+                }
                 else -> null
             }
         }
-        return LiveGate.Permit(LiveOperation.Semantic(action), title, review)
+        return LiveGate.Permit(LiveOperation.Semantic(action), title, review, voiceReview)
     }
 
     return when (decision) {
+        LiveDecision.OpenWebsite -> {
+            val site = requestedWebsite(target, goal)
+                ?: return LiveGate.Block("Please specify one website to open in Chrome.")
+            if (site.matches(screen)) return LiveGate.Stale
+            LiveGate.Permit(site, OPEN_WEBSITE_TITLE)
+        }
         is LiveDecision.Tap -> {
             val matches = screen.elements.count { it.id == decision.id }
             when {
@@ -133,8 +175,22 @@ fun liveGate(target: AppInfo, goal: String, screen: Screen, bounds: Box, decisio
                 else -> tap(findElement(decision.id)!!)
             }
         }
+        LiveDecision.ReviewSend -> {
+            if (draft == null || editor == null || editor.source != screen) return LiveGate.Stale
+            val button = chatSendButton(editor.verificationScreen, bounds)
+                ?: return LiveGate.Block("I couldn’t verify the Send button. Nothing was sent.")
+            // The model selected the verified label. A tap is only permitted after a
+            // fresh review and an exact match of the same label, chat and editor.
+            val area = button.bounds
+            val x = area.left + (area.right - area.left) / 2
+            val y = area.top + (area.bottom - area.top) / 2
+            tap(button, LiveOperation.Gesture(x, y))
+        }
         is LiveDecision.TapAt -> {
             val (x, y) = bounds.point(decision.point)
+            if (editor != null && editor.verificationScreen.elements.any { it.editable && !it.value.isNullOrEmpty() }) {
+                return LiveGate.Block("A message is already in the field. I left it unsent.")
+            }
             val hits = screen.elements.filter { it.bounds.contains(x, y) }
             val candidates = hits.filter { it.clickable || it.editable }
             when {
@@ -148,18 +204,57 @@ fun liveGate(target: AppInfo, goal: String, screen: Screen, bounds: Box, decisio
                 candidates.size == 1 && screen.elements.count { it.id == candidates.single().id } != 1 ->
                     LiveGate.Block("That control is ambiguous.")
                 candidates.size == 1 -> tap(candidates.single())
+                draft != null -> LiveGate.Block("I couldn’t verify the Send button. Nothing was sent.")
                 hits.any { it.selected && it.labels.isNotEmpty() } ->
                     LiveGate.Block("That control is already selected.")
-                else -> LiveGate.Permit(
-                    LiveOperation.Gesture(x, y), "Tap at ($x, $y)",
-                    "Allow the tap at ($x, $y)? The control could not be identified.",
-                )
+                else -> {
+                    // Keep exact coordinates on the phone. A numeric title would
+                    // be filtered out of verified_steps as a possible private code.
+                    val row = when (decision.point.y) {
+                        in 0..333 -> "top "
+                        in 667..1000 -> "bottom "
+                        else -> ""
+                    }
+                    val side = when (decision.point.x) {
+                        in 0..333 -> "left"
+                        in 667..1000 -> "right"
+                        else -> "center"
+                    }
+                    val labels = hits.filterNot { it.scrollable }.flatMap { it.labels }.distinct()
+                    LiveGate.Permit(
+                        LiveOperation.Gesture(x, y), "Tap near the $row$side",
+                        "Allow the tap at ($x, $y)? The control could not be identified.",
+                        voiceReview = labels.isEmpty() && screen.elements.none { it.editable && !it.value.isNullOrEmpty() },
+                    )
+                }
+            }
+        }
+        is LiveDecision.Draft -> {
+            if (editor != null && editor.source != screen) return LiveGate.Stale
+            val evidence = editor?.verificationScreen ?: screen
+            val field = chatComposer(evidence, bounds)
+            val recipient = chatRecipient(evidence, bounds, decision.recipient)
+            when {
+                field == null || field.id != decision.id || recipient == null ->
+                    LiveGate.Block("I couldn’t verify the chat and message box. Please check the recipient.")
+                decision.text.isBlank() || decision.text.length > LiveTool.MAX_MESSAGE_LENGTH ||
+                    decision.text.hasInvalidControls() || SECRET_GOAL.containsMatchIn(decision.text) ||
+                    decision.text.any { it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069' } ->
+                    LiveGate.Block("I couldn’t prepare that message.")
+                field.value != "" && draft?.ready(evidence) != true ->
+                    LiveGate.Block("There’s already text in the message box. I left it untouched.")
+                field.value == decision.text -> LiveGate.Stale
+                else -> {
+                    val chat = ChatBinding(screen.packageName, screen.windowId, bounds, recipient, decision.text)
+                    LiveGate.Permit(LiveOperation.Semantic(Action.Type(field, decision.text), chat), "Prepare draft")
+                }
             }
         }
         is LiveDecision.Type -> {
             val matches = screen.elements.count { it.id == decision.id }
             val element = findElement(decision.id)
             when {
+                draft != null -> LiveGate.Block("I left the draft unsent. Please tell me what to change.")
                 matches == 0 -> LiveGate.Stale
                 matches > 1 -> LiveGate.Block("That field is ambiguous.")
                 element == null || !element.enabled || !element.editable || element.password ->
@@ -228,6 +323,7 @@ fun liveGate(target: AppInfo, goal: String, screen: Screen, bounds: Box, decisio
                     else -> LiveGate.Permit(
                         LiveOperation.Gesture(x, y, endX, endY), "Swipe",
                         if (scrollable) null else "Allow this swipe? The scrollable area could not be identified.",
+                        voiceReview = !scrollable,
                     )
                 }
             }

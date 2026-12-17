@@ -41,6 +41,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.androidfly.FlyApp
 import dev.androidfly.FlyService
 import dev.androidfly.engine.Phase
+import dev.androidfly.engine.live.availableLiveApps
 import dev.androidfly.live.LiveLaunch
 import dev.androidfly.engine.TaskState
 import dev.androidfly.engine.realtime.HttpsSignaling
@@ -94,14 +95,13 @@ internal fun FlyScreen(app: FlyApp, compact: Boolean, leave: () -> Unit) {
             return
         }
         val start = if (grant == null) request else LiveLaunch(
-            request.target, request.instruction, request.feedback, request.profile, grant,
+            request.instruction, request.feedback, request.profile, grant,
         )
         liveError = access.startLive(start)
         if (liveError == null) {
             editor.text = ""
             page = Page.HOME
-            // The foreground service opens the target. A second task transition here
-            // can strand the accessibility window query on Xiaomi during onStop.
+            // Leave the editor only once the foreground microphone service is active.
         }
     }
     val screenShare = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -176,7 +176,7 @@ internal fun FlyScreen(app: FlyApp, compact: Boolean, leave: () -> Unit) {
                 }
                 Page.LIVE -> {
                     val profile = prefs.active
-                    val apps = remember(service) { service?.driver?.installedApps().orEmpty() }
+                    val apps = remember(service) { availableLiveApps(service?.driver?.installedApps().orEmpty()) }
                     val destination = when {
                         profile.useUsb -> "api.openai.com via USB Mac"
                         profile.useApiKey -> "api.openai.com · Saved API key"
@@ -188,14 +188,14 @@ internal fun FlyScreen(app: FlyApp, compact: Boolean, leave: () -> Unit) {
                             editor.cancelVoice()
                             val access = service
                             if (access == null) notice = Notice.ACCESS else liveError = access.checkAccess(target)
-                        }) { target, text, feedback ->
+                        }) { text, feedback ->
                         when {
                             service == null -> notice = Notice.ACCESS
                             HttpsSignaling.validationError(profile) != null -> providerSettings()
                             else -> {
                                 editor.cancelVoice()
                                 liveError = null
-                                launch = LiveLaunch(target, text, feedback, profile)
+                                launch = LiveLaunch(text, feedback, profile)
                                 if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                                     PackageManager.PERMISSION_GRANTED) afterMic()
                                 else liveMic.launch(Manifest.permission.RECORD_AUDIO)
@@ -264,7 +264,7 @@ internal fun FlyScreen(app: FlyApp, compact: Boolean, leave: () -> Unit) {
                                         Spacer(Modifier.width(12.dp))
                                         Column(Modifier.weight(1f)) {
                                             Text("Live control", fontWeight = FontWeight.SemiBold)
-                                            Text("Talk while AndroidFly operates one app", fontSize = 13.sp,
+                                            Text("Speak or type a task. Live picks the app.", fontSize = 13.sp,
                                                 lineHeight = 18.sp, color = colors.onPrimaryContainer)
                                         }
                                         Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, tint = colors.primary)
@@ -293,7 +293,8 @@ internal fun FlyScreen(app: FlyApp, compact: Boolean, leave: () -> Unit) {
             title = { Text("Enable phone control") },
             text = {
                 Text("AndroidFly needs accessibility access to read visible controls, tap, type and scroll for your instructions. " +
-                    "You can pause or stop from the floating bar. Local commands run on this phone. Realtime asks before sharing screen labels.\n\n" +
+                    "Pause or stop from the floating bar. Local commands stay on this phone. Reviewed tasks ask before sharing labels. " +
+                    "Live shares audio and app names with your provider, then shares the screen of the app it selects.\n\n" +
                     "In Android settings, choose AndroidFly under downloaded or installed apps, then turn on the service.")
             },
             confirmButton = {

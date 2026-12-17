@@ -44,6 +44,10 @@ data class Element(
     val value: String? = null,
     val canSubmit: Boolean = false,
     val tab: Boolean = false,
+    /** Nearest retained accessibility ancestor in this observation. */
+    val parentId: Int? = null,
+    /** Short name of a standard Android widget, when available. */
+    val widget: String? = null,
 )
 
 data class Screen(
@@ -51,6 +55,10 @@ data class Screen(
     val elements: List<Element>,
     val windowId: Int = -1,
     val keyboardVisible: Boolean = false,
+    /** Local evidence from Chrome's native, unfocused address bar. Never send the address to the model. */
+    val browserHost: String? = null,
+    /** This observation's native address field. Its traversal index can change when Chrome opens the keyboard. */
+    val browserAddressId: Int? = null,
 )
 
 /** Concrete operations. A target is only valid for the screen which provided it. */

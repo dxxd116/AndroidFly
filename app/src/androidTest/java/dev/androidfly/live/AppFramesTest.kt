@@ -33,6 +33,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -64,23 +65,32 @@ class AppFramesTest {
                     assertEquals(Execution.Applied, access.driver.perform(Screen("", emptyList()), Action.Open(target)))
                     access.driver.forLive(target)
                 }
-                val screen = withTimeout(15_000) {
-                    while (true) {
-                        val observed = withContext(Dispatchers.Main) { driver.observe() }
-                        if (observed != null && observed.packageName == targetPackage) return@withTimeout observed
-                        delay(100)
-                    }
-                    error("No test window")
-                }
-                frames = withContext(Dispatchers.Main) { AppFrames(access, driver, null, handler) {} }
+                val activeFrames = withContext(Dispatchers.Main) { AppFrames(access, driver, null, handler) {} }
+                frames = activeFrames
                 handler.post {
                     started.countDown()
                     release.await(10, TimeUnit.SECONDS)
                 }
                 assertTrue(started.await(3, TimeUnit.SECONDS))
-                val stalled = async(Dispatchers.Main) { requireNotNull(frames).capture(screen) }
+                // During launch the window or its editable fields can change before
+                // capture starts. Retry only until the first real screenshot callback
+                // is queued behind our latch. Handler.post uses message code zero.
+                val stalled = async(Dispatchers.Main) {
+                    while (true) {
+                        val screen = driver.observe()
+                        if (screen != null) {
+                            val frame = activeFrames.capture(screen)
+                            if (frame != null || handler.hasMessages(0)) break
+                        }
+                        delay(100)
+                    }
+                }
+                withTimeout(6_500) {
+                    while (!handler.hasMessages(0) && !stalled.isCompleted) delay(20)
+                }
+                assertTrue("No screenshot callback reached the video queue", handler.hasMessages(0))
                 delay(750)
-                assertTrue(!stalled.isCompleted)
+                assertFalse("Capture finished before releasing the video worker. ${activeFrames.issue}", stalled.isCompleted)
                 // Cancellation uses the same main-thread path as a spoken interruption.
                 withTimeout(1_500) { stalled.cancelAndJoin() }
                 release.countDown()
@@ -89,7 +99,7 @@ class AppFramesTest {
                     while (true) {
                         val current = withContext(Dispatchers.Main) { driver.observe() }
                         val captured = current?.let {
-                            withContext(Dispatchers.Main) { requireNotNull(frames).capture(it) }
+                            withContext(Dispatchers.Main) { activeFrames.capture(it) }
                         }
                         if (captured != null) return@withTimeout captured
                         delay(250)

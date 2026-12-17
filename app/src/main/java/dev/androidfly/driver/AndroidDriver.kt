@@ -20,6 +20,7 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import androidx.core.net.toUri
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import dev.androidfly.engine.Action
 import dev.androidfly.engine.AppInfo
@@ -50,8 +51,8 @@ class AndroidDriver private constructor(
     constructor(service: AccessibilityService) : this(service, LiveGestureAdmission(), null)
 
     /** The relaxed focus rule is confined to this Live request. Gesture admission stays shared. */
-    internal fun forLive(target: AppInfo) =
-        AndroidDriver(service, liveGesture, LiveWindows(service, target.packageName))
+    internal fun forLive(target: AppInfo? = null) =
+        AndroidDriver(service, liveGesture, LiveWindows(service, target?.packageName))
 
     private data class Launchable(val app: AppInfo, val component: ComponentName)
 
@@ -162,8 +163,14 @@ class AndroidDriver private constructor(
         val window = foreground() ?: return null
         val records = mutableListOf<NodeRecord>()
         var reads = 0
+        val chrome = liveWindows != null && window.packageName == "com.android.chrome"
+        var locationBar: Int? = null
+        var browserAddressId: Int? = null
+        var browserHost: String? = null
+        var document = false
+        var loading = false
 
-        fun visit(node: AccessibilityNodeInfo, parent: Int?, path: List<Int>, depth: Int) {
+        fun visit(node: AccessibilityNodeInfo, parent: Int?, path: List<Int>, depth: Int, webContent: Boolean = false) {
             // Only the exact verified and masked native toolbar is excluded. Keep the
             // original child indexes in paths so reacquisition cannot hit a sibling.
             if (node == window.accessory || records.size >= MAX_NODES) {
@@ -173,12 +180,31 @@ class AndroidDriver private constructor(
             val id = records.size
             val record = readNode(node, id, parent, path, window.bounds)
             records += record
+            val web = webContent || (chrome && node.className == "android.webkit.WebView")
+            if (chrome && !webContent) {
+                // Chrome also exposes page-authored IDs. Only trust the native location
+                // bar outside the document, with a displayed address rather than a draft.
+                if (web && record.visible && record.childCount > 0) document = true
+                if (!web) when (node.viewIdResourceName) {
+                    "com.android.chrome:id/location_bar" -> locationBar = id
+                    "com.android.chrome:id/toolbar_progress_bar" -> if (record.visible) loading = true
+                    "com.android.chrome:id/url_bar" -> if (parent != null && parent == locationBar &&
+                        record.visible && record.editable && !record.password
+                    ) {
+                        browserAddressId = id
+                        if (!record.focused) {
+                            val address = record.value.orEmpty().trim().removePrefix("https://")
+                            browserHost = "https://$address".toUri().host?.lowercase()
+                        }
+                    }
+                }
+            }
             if (depth < MAX_DEPTH) {
                 val children = minOf(record.childCount, MAX_CHILD_READS - reads)
                 for (index in 0 until children) {
                     if (records.size >= MAX_NODES) break
                     reads++
-                    node.getChild(index)?.let { visit(it, id, path + index, depth + 1) }
+                    node.getChild(index)?.let { visit(it, id, path + index, depth + 1, web) }
                 }
             }
             node.recycle()
@@ -187,7 +213,13 @@ class AndroidDriver private constructor(
         visit(window.root, null, emptyList(), 0)
         window.accessory?.recycle()
         return Capture(
-            projectScreen(window.packageName, window.id, records).copy(keyboardVisible = window.keyboardVisible),
+            projectScreen(window.packageName, window.id, records).copy(
+                keyboardVisible = window.keyboardVisible,
+                browserAddressId = browserAddressId,
+                browserHost = browserHost?.takeIf { document && !loading && records.none { node ->
+                    node.labels.any { it.startsWith("ERR_") || it.startsWith("DNS_PROBE_") }
+                } },
+            ),
             window.displayId,
             window.bounds,
             window.obstacles,
@@ -243,6 +275,7 @@ class AndroidDriver private constructor(
             childCount = node.childCount,
             tab = node.className == "android.app.ActionBar\$Tab" ||
                 AccessibilityNodeInfoCompat.wrap(node).roleDescription?.toString()?.lowercase(Locale.ROOT) in TAB_ROLES,
+            widget = frameworkWidget(node.className),
         )
     }
 
@@ -276,12 +309,14 @@ class AndroidDriver private constructor(
         target: Element,
         typing: Boolean = false,
         needsFocus: Boolean = typing,
+        chatAction: LiveOperation.Semantic? = null,
         action: (AccessibilityNodeInfo) -> Execution,
     ): Execution {
         val current = capture() ?: return Execution.Stale
         if (current.screen.restricted() || !isCurrentTarget(expected, current.screen, target, typing)) {
             return Execution.Stale
         }
+        if (chatAction?.chat?.permits(current.screen, chatAction.action) == false) return Execution.Stale
         if (!target.enabled) return Execution.Failed("This control is disabled.")
         if (target.password) return Execution.Failed("Password fields cannot be controlled.")
         val record = current.nodes[target.id] ?: return Execution.Stale
@@ -293,25 +328,51 @@ class AndroidDriver private constructor(
         }
     }
 
-    override suspend fun perform(expected: Screen, action: Action): Execution {
+    /** The model chooses only the bound website. Never forward page text to an intent. */
+    internal suspend fun openWebsite(expected: Screen, website: LiveOperation.OpenWebsite): Execution {
+        currentCoroutineContext().ensureActive()
+        if (liveWindows == null || liveGesture.inProgress || expected.packageName != "com.android.chrome") return Execution.Stale
+        val current = observe() ?: return Execution.Stale
+        if (!sameWindow(expected, current) || current.restricted() || website.matches(current)) return Execution.Stale
+        val intent = Intent(Intent.ACTION_VIEW, "https://${website.host}/".toUri())
+            .setPackage(expected.packageName)
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return try {
+            service.startActivity(intent, ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle())
+            Execution.Applied
+        } catch (_: ActivityNotFoundException) {
+            Execution.Failed("Chrome couldn’t open the website.")
+        } catch (_: SecurityException) {
+            Execution.Failed("Android didn’t allow Chrome to open the website.")
+        }
+    }
+
+    internal fun openApp(target: AppInfo, returning: Boolean = false): Execution {
+        val app = launchables().singleOrNull { it.app == target } ?: return Execution.Stale
+        val intent = Intent.makeMainActivity(app.component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (!returning && target.packageName == "com.android.settings") intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        return try {
+            if (liveWindows == null) service.startActivity(intent)
+            else service.startActivity(intent, ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle())
+            Execution.Applied
+        } catch (_: ActivityNotFoundException) {
+            Execution.Failed("The app is no longer launchable.")
+        } catch (_: SecurityException) {
+            Execution.Failed("Android did not allow the app to launch.")
+        }
+    }
+
+    override suspend fun perform(expected: Screen, action: Action): Execution =
+        perform(expected, LiveOperation.Semantic(action))
+
+    internal suspend fun perform(expected: Screen, operation: LiveOperation.Semantic): Execution {
+        val action = operation.action
         currentCoroutineContext().ensureActive()
         if (liveGesture.inProgress) return Execution.Stale
         return when (action) {
-            is Action.Open -> {
-                val app = launchables().singleOrNull { it.app == action.app } ?: return Execution.Stale
-                val intent = Intent.makeMainActivity(app.component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                if (app.app.packageName == "com.android.settings") intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                try {
-                    if (liveWindows == null) service.startActivity(intent)
-                    else service.startActivity(intent, ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle())
-                    Execution.Applied
-                } catch (_: ActivityNotFoundException) {
-                    Execution.Failed("The app is no longer launchable.")
-                } catch (_: SecurityException) {
-                    Execution.Failed("Android did not allow the app to launch.")
-                }
-            }
-            is Action.Tap -> onTarget(expected, action.target) { node ->
+            is Action.Open -> openApp(action.app)
+            is Action.Tap -> onTarget(expected, action.target, chatAction = operation) { node ->
                 when {
                     action.target.clickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK) -> Execution.Applied
                     !action.target.clickable && action.target.editable &&
@@ -319,7 +380,7 @@ class AndroidDriver private constructor(
                     else -> Execution.Failed("The app did not accept the click.")
                 }
             }
-            is Action.Type -> onTarget(expected, action.target, typing = true) { node ->
+            is Action.Type -> onTarget(expected, action.target, typing = true, chatAction = operation) { node ->
                 when {
                     !action.target.editable -> Execution.Failed("This is not an editable field.")
                     !node.isFocused && !node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) ->

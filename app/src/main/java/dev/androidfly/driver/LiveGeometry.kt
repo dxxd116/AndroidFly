@@ -27,6 +27,7 @@ internal fun liveActionHold(
     phone: LiveWindowInfo, above: List<LiveWindowInfo>, externalFocus: Boolean, operation: LiveOperation,
 ): LiveHold? {
     val covered = when (operation) {
+        is LiveOperation.OpenWebsite -> false // An explicit package and display, no global keyboard input.
         is LiveOperation.Gesture -> above.any { segmentTouchesBox(operation, it.bounds) }
         is LiveOperation.Semantic -> when (val action = operation.action) {
             is Action.Type -> {

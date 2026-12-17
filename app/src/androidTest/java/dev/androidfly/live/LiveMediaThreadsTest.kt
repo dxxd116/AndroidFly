@@ -4,6 +4,8 @@ import android.os.Looper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import dev.androidfly.engine.live.LiveDecision
 import dev.androidfly.engine.live.LiveModel
+import dev.androidfly.engine.live.LiveAppChoice
+import dev.androidfly.engine.live.LiveAppRequest
 import dev.androidfly.engine.live.LiveObservation
 import dev.androidfly.engine.live.SpeechSignal
 import java.util.concurrent.CountDownLatch
@@ -51,6 +53,10 @@ class LiveMediaThreadsTest {
                     assertSame(speech, Thread.currentThread())
                     return itemId
                 }
+                override suspend fun chooseApp(input: LiveAppRequest): LiveAppChoice {
+                    assertSame(speech, Thread.currentThread())
+                    return LiveAppChoice.Ask(input.goal)
+                }
                 override suspend fun decide(input: LiveObservation): LiveDecision = error("No screen expected")
                 override suspend fun speak(message: String) = error("No reply expected")
                 override fun close() { closed.complete(Thread.currentThread()) }
@@ -73,6 +79,7 @@ class LiveMediaThreadsTest {
                     model.interrupt()
                     assertSame(speech, interrupted.await())
                     assertEquals("next-turn", model.transcribe("next-turn"))
+                    assertEquals(LiveAppChoice.Ask("Which one?"), model.chooseApp(LiveAppRequest("Which one?", emptyList())))
                 }
                 assertEquals(1L, release.count)
             }

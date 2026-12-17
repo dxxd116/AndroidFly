@@ -1,14 +1,16 @@
 # AndroidFly
 
-AndroidFly is a native Android assistant. Speak or type an instruction, watch the next target light up, then pause, redirect or stop from the floating controls. Use Local for common English and Chinese commands, reviewed Realtime for one step at a time, or [Live control](docs/LIVE.md) for hands-free navigation in a chosen app. Live uses fresh app images and lets you interrupt by voice.
+AndroidFly is a native Android assistant. Speak or type an instruction, watch the next target light up, then pause, redirect or stop from the floating controls. Use Local for common English and Chinese commands, reviewed Realtime for one step at a time, or [Live control](docs/LIVE.md) to navigate and switch apps by voice. Live uses fresh app images and lets you interrupt by voice.
 
 This is an independent implementation inspired by [Skydive](https://openai.com/index/meet-skydive/). The [starting revision of AndroidFly](https://github.com/dxxd116/AndroidFly/tree/7d89f3a558d6fcde1bacde9baecfb4842cba9186) had a license and ignore rules. The [implementation plan](docs/PLAN.md) describes the Android architecture and scope.
 
-| Choose Live control | Check the provider and app | Review sharing before starting |
+| Choose Live control | Describe the task | Review sharing before starting |
 | --- | --- | --- |
-| ![AndroidFly home with version and Live control](docs/screenshots/live-home.png) | ![OpenAI Realtime with Xiaomi Clock selected](docs/screenshots/live-target.png) | ![Starting instruction, spoken feedback and consent](docs/screenshots/live-ready.png) |
+| ![AndroidFly home with version and Live control](docs/screenshots/live-home.png) | ![Live starts with an optional instruction and automatic app choice](docs/screenshots/live-target.png) | ![Spoken feedback, sharing details and Start Live](docs/screenshots/live-ready.png) |
 
-**[Live control](docs/LIVE.md)** asks the selected model to choose one action from the current screen, verifies the outcome and offers new choices. You can speak naturally. New speech suspends pending actions. [See the Xiaomi and emulator results](docs/TESTING.md#live-verification).
+**[Live control](docs/LIVE.md)** sends your request and available app names to the selected Realtime model. It picks an app, then chooses one action at a time from the current screenshot and filtered accessibility tree. Follow-ups stay in that app until the model requests a switch or you pick another one. If a screen tap is covered or has no visible effect, the model gets a fresh look with the original request. You can speak naturally. New speech suspends pending actions. [See the Xiaomi and emulator results](docs/TESTING.md#live-verification).
+
+Try “Send myself an afternoon greeting in WeChat.” Live can compose a draft and show the chat name and message for [voice confirmation](docs/LIVE.md#review-a-wechat-message). You can ask it to change the wording. Check the recipient and latest draft before saying “Send it” or “确认发送”.
 
 ## Try it
 
@@ -16,10 +18,14 @@ This is an independent implementation inspired by [Skydive](https://openai.com/i
 2. Open AndroidFly and tap **Enable phone control**. If you see the **Set up** button, it opens the same guide. Read the disclosure. In Android accessibility settings, select **AndroidFly** under downloaded or installed apps and turn on the service. The home screen shows **Ready** when connected.
 3. Start with **Local**. Type **Open Clock and tap Stopwatch** or choose an example. Tap **Run**. No provider account is needed for local commands.
 4. For voice, tap the microphone and grant access while using the app. Speak, tap **Finish** if needed, then review or edit the transcript before tapping **Run**. In the ARM64 preview with bundled speech, **Settings → Local voice input → On device** handles Mandarin and English offline for up to 20 seconds. Choose **Android service** for the system recognizer, which may use a network service. The small build uses the Android service only.
-5. For autonomous voice navigation on Android 10 or later, configure a compatible Realtime provider, open **Live control**, choose one app and review the sharing notice. Use **Check app access** to check the window locally. Tap **Start Live** and speak when the bar shows **Listening**. Say “pause” to redirect by voice, “stop” to cancel the task and mute, or “Stop Live” to end the session. [Try the Clock walkthrough](docs/LIVE.md).
+5. For automatic app control on Android 10 or later, open **Live control**, check the Realtime provider and review sharing. Type a starting instruction or leave it blank and tap **Start Live**. When you see **Listening**, try “Show my alarms.” Live can pick Clock without you naming it. [Try the Clock walkthrough](docs/LIVE.md).
 6. In **Settings**, optionally enable **Floating shortcut** or add the **AndroidFly** Quick Settings tile. Either opens a small command box over the current app. Drag the floating icon or the title of the task bar to move it.
 
-Use **Pause** to take over, the pencil to edit a reviewed command, or the red **Stop** button to end control. Manual touches during a task can pause it. While Live is waiting for its first request, you can tap a field to open the keyboard. Stopping cannot undo a step already delivered to an app. To turn off phone control, disable AndroidFly in Android accessibility settings.
+**Switch apps in the same call.** Describe your next task, say “Open WeChat” or “切换到微信”, or tap **Apps** on the floating bar to pick one yourself. The newly selected app’s screen can be shared with the provider. Choosing manually clears the old task and waits for a new instruction. [How app switching works](docs/LIVE.md#switch-apps).
+
+**Live keeps listening between requests.** Tap **Pause** to mute. Tap **Resume** on the floating bar or AndroidFly home screen to bring the selected app back and continue the same call. Tap **Stop** to end control. If AndroidFly cannot verify a step, it waits for your next instruction without repeating the input. With Chrome selected, try “Open google.com.” AndroidFly can offer the requested website as one direct navigation choice.
+
+Use the pencil to edit a reviewed command. Manual touches during a task can pause it. While Live is waiting for its first request, you can tap a field to open the keyboard. Stopping cannot undo a step already delivered to an app. To turn off phone control, disable AndroidFly in Android accessibility settings.
 
 ### Local commands
 
@@ -49,7 +55,7 @@ Provider settings are separate. USB pairing, custom bearer tokens and custom URL
 
 - The accessibility service reads visible controls for an active request and can launch apps, tap named controls, set text, submit a focused field, scroll, point, go back and return home. Phone control works without a connected computer, root or a screen recorder.
 - In reviewed Realtime mode **Share** permits the request, launchable app names and filtered screen labels from the named app to go to the chosen endpoint for this task. AndroidFly asks again for each new app. **Allow** approves one reviewed action. Model taps, typing and submissions require review. Local switches, sensitive labels, overwrites and non-search submissions also prompt.
-- **Live control** streams microphone audio while listening, even when the first instruction is typed. It shares on-demand app images and control hints with the selected provider. It can navigate automatically and asks for review when required. Live waits if another app covers the selected one. The floating controls and the foreground notification can end the session.
+- **Live control** streams microphone audio while listening, even when the first instruction is typed. For app selection the provider gets the eligible launcher names and temporary choice IDs. AndroidFly keeps the package mapping local. It shares on-demand app images and a filtered accessibility tree only after verifying the chosen app. It can navigate automatically and asks for review when required. Live waits if another app covers the selected one. The floating controls and the foreground notification can end the session.
 - In the regular command box, Realtime streams audio only during voice capture. Typing and tapping **Run** keeps the microphone off. AndroidFly keeps the current task and draft in memory. The receiving provider, the system recognizer and target apps have their own data policies.
 - Password fields, known protected system screens and a locked phone block control. AndroidFly cannot recognize every personal label or consequential button. Review the screen before approving. Handle authentication, payments and sensitive actions yourself.
 - Local and reviewed tasks rely on accessibility labels. Live can also propose a tap or swipe on an image, subject to additional checks. Hidden controls, games, custom views and protected screens may still be inaccessible. No mode streams continuous video.
@@ -94,6 +100,8 @@ flowchart TD
     Driver <--> Apps["Foreground Android app"]
     Runner --> UI
     UI --> Live["Live session and interruption handling"]
+    Live <--> Choice["App names and one app choice before capture"]
+    Choice <--> Peer
     Live <--> Visual["Image, control hints and one proposed action"]
     Visual <--> Peer
     Live --> Policy["Local checks, review and verification"]

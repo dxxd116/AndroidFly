@@ -12,7 +12,6 @@ import dev.androidfly.engine.Phase
 import dev.androidfly.engine.live.LiveOperation
 import dev.androidfly.engine.realtime.Provider
 import dev.androidfly.engine.realtime.RealtimeProfile
-import dev.androidfly.live.LiveLaunch
 import dev.androidfly.rtc.LocalRealtimeServer
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.Dispatchers
@@ -44,6 +43,7 @@ class LiveKeyboardTest {
         val turns = CopyOnWriteArrayList<Pair<Int, Boolean>>()
         val targets = listOf("Harbor", "Pear")
         LocalRealtimeServer { context ->
+            if (context.optString("mode") == "choose_app") return@LocalRealtimeServer """{"choice":"use_screen"}"""
             val step = context.getJSONArray("verified_steps").length()
             turns += step to context.optBoolean("keyboard_visible")
             val controls = context.getJSONArray("controls")
@@ -71,7 +71,7 @@ class LiveKeyboardTest {
                     val driver = withContext(Dispatchers.Main) {
                         access.clear()
                         val selected = access.driver.installedApps().single { it.packageName == browser }
-                        assertNull(access.startLive(LiveLaunch(selected, "", false, profile)))
+                        access.startLiveWithPicker(selected, profile)
                         access.driver.forLive(selected)
                     }
                     suspend fun awaitMessage(message: String) = withTimeout(35_000) {
@@ -82,10 +82,19 @@ class LiveKeyboardTest {
                     }
                     awaitMessage("Listening…")
                     withContext(Dispatchers.Main) {
-                        val page = checkNotNull(driver.observe())
+                        // The native window can be ready before WebView publishes
+                        // its controls to accessibility after an app switch.
+                        val page = withTimeout(8_000) {
+                            var snapshot = driver.observe()
+                            while (snapshot == null || snapshot.elements.none { "Orchard" in it.labels } ||
+                                snapshot.elements.none { "Meadow" in it.labels }
+                            ) {
+                                delay(100)
+                                snapshot = driver.observe()
+                            }
+                            snapshot
+                        }
                         assertEquals(browser, page.packageName)
-                        assertTrue(page.elements.any { "Orchard" in it.labels })
-                        assertTrue(page.elements.any { "Meadow" in it.labels })
                         if (!page.keyboardVisible) {
                             val field = page.elements.single { it.editable && !it.password &&
                                 it.labels.any { label -> label.contains("Test field") || label.contains("Tap to open the keyboard") } }

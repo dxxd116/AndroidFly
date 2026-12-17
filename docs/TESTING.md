@@ -61,21 +61,156 @@ For a real connection follow the [personal key guide](PROVIDERS.md#save-a-person
 
 ## Live verification
 
+### Model decisions from the current screen
+
+In **0.3.21** the [observation tests](../engine/src/test/kotlin/dev/androidfly/engine/live/LiveObservationTest.kt) check linked control IDs, sibling order, masked values, truncation and an empty accessibility tree. The [app selection tests](../engine/src/test/kotlin/dev/androidfly/engine/live/LiveAutomaticAppTest.kt) feed the same follow-up “打开第三个对话” to two different apps, both immediately after manual selection and after a completed task. The test provider must see the current screen first. Only a model request for another app can initiate a new directory decision.
+
+On 17 December 2026 the muted Android 17 emulator completed all five visual chat cases and three native accessibility chat cases. The visual fixture includes a conversation list with hidden descendants. The scripted provider picked the third row by image-relative coordinates, selected the field, prepared a greeting, picked the Send location on a later frame and declined the review. Neither the model request nor the production code contains a numbered conversation action. Other cases approve, decline or revise the draft. A separate test changes a native draft during review and verifies that the stale approval cannot submit it.
+
+The Chrome and Clock fixture passed a single spoken goal spanning both apps, a later spoken redirect after Harbor and Pear, and a typed request with automatic app selection. The tests check that each screen decision has a new image and linked tree, while the app directory contains neither. The on-device app, WebRTC transport, fixture and gestures were real. Scripted choices and speech events establish the execution path only. They do not measure a live provider’s visual accuracy.
+
+For **0.3.23** (35), all six visual chat cases passed on the muted Android 17 emulator. Each request for send review used only the `review_send` choice, after a fresh image and verified readback. A scripted confirmation submitted the draft once. Refusal left the draft unsent. The replacement scenarios reached a new review, and stale approvals could not approve the changed wording. No live provider was used for these tests.
+
+The engine tests also reject an obscured, missing or duplicate label, extra coordinates or consent flags from a provider, a changed conversation and unexpected editor text. Recoverable failures before dispatch can keep a verified draft for a new user turn. The test with an accepted but unverified send cannot dispatch it again.
+
+### WeChat draft and voice confirmation
+
+Use a muted, disposable Android 14 or later emulator with both AndroidFly debug APKs, microphone permission and the accessibility setup below. The [chat fixture](../tools/chat-fixture/Chat.java) has no network permission. It records a local submission count. The [instrumentation tests](../app/src/androidTest/java/dev/androidfly/LiveChatTest.kt) use real Android accessibility, UI and WebRTC with scripted speech events and a local peer.
+
+```sh
+./gradlew :engine:test :app:assembleDebug :app:assembleDebugAndroidTest
+bash tools/chat-fixture/build.sh
+agent-device install build/chat-fixture/Chat.apk --platform android --serial "$SERIAL"
+adb -s "$SERIAL" shell am instrument -w -r -e testMutedMicrophone true \
+  -e liveChat true -e class dev.androidfly.LiveChatTest \
+  dev.androidfly.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+Expect exactly one submission after explicit confirmation, no submission after refusal, and no submission if the draft changes during confirmation. The [runner tests](../engine/src/test/kotlin/dev/androidfly/engine/live/LiveChatRunnerTest.kt) also exercise a different recipient, multiple follow-up replies, interruption, expiry and an incorrect provider approval. The local tests do not establish real WeChat delivery or live transcription accuracy.
+
+On 17 December 2026 all three chat scenarios passed on the muted Android 17 emulator. The Xiaomi 12 Pro received **0.3.16** (28) with its original signing certificate. The installed APK matched the optimized build, which also loaded native WebRTC audio and decoded the three bundled speech samples on the emulator.
+
+In the user-started OpenAI session at 14:37 Shanghai time, AndroidFly switched to WeChat but repeatedly lost access to its window. The navigation review disappeared before dispatch. The user stopped the call at 14:38:36. No input was dispatched inside WeChat. **Check app access** reproduced the loss of access at 14:41 with no microphone or provider. Android reported the physical WeChat window as active and focused alongside a second focused app on a virtual display.
+
+With **0.3.17** (29), the same local check held the correct window with both displays focused. Its root reported itself invisible. AndroidFly now accepts that wrapper when it belongs to the active, focused physical window and the selected package. It still requires visible controls before performing named actions. This check revealed a separate issue on the main WeChat tabs. Android returned no labels, buttons or editor in the normal accessibility hierarchy.
+
+**0.3.18** (30) confirmed that the root had no children even with the full view hierarchy requested. The local check gave the same result on the main tabs and after the user opened their own chat. The virtual display remained active through the checks.
+
+On **0.3.19** (31), the approved local check at 15:01 Shanghai time found the open chat title and composer from the window image. During the user-started OpenAI session, AndroidFly focused the field at 15:03:20, typed at 15:03:29 and verified the exact draft and visible Send button at 15:03:30. The user requested a rewrite at 15:03:33, while Live was waiting for the next model choice. The interruption discarded the draft binding, so the existing-text check blocked the rewrite. The session closed at 15:05:34 without a Send dispatch.
+
+On **0.3.21** (33), a user-started OpenAI call on the Xiaomi opened WeChat at 15:54 Shanghai time. Android supplied an empty accessibility tree. The first approved image tap produced a visible change. After the second approved tap at 15:55:38 the keyboard stayed hidden and the phone could not verify a change. A later point remained covered until the next voice input. The provider requested a switch at 15:57:30. The recorded events do not identify the new app or the conversation. The call ended at 15:58 without a write or Send dispatch.
+
+On **0.3.22** (34), the Xiaomi installed the signed APK at 16:09:54. The user started one OpenAI call at 16:12:58. It selected WeChat and asked about wording three times before proposing a tap. A touch-approved tap opened the keyboard. A second proposed point was covered. At 16:15:19 the phone discarded that point, requested a fresh decision and wrote the draft at 16:15:25 without another voice turn. Readback succeeded. The phone then rejected the proposed Send location. The user confirmed the bar reported that it could not verify the Send button. The status events cannot distinguish a missed point from an unavailable label. The call ended at 16:16:29 without a send review or dispatch.
+
+#### Visual chat fixture
+
+The [visual test](../app/src/androidTest/java/dev/androidfly/VisualLiveChatTest.kt) uses the same fixture with its descendants hidden from accessibility. Its scripted peer supplies normalized coordinates for this fixture only. Every screen request must contain one decodable image, a tree and a control list. Start the muted emulator with a normal soft keyboard enabled. An automation keyboard that suppresses the keyboard window prevents draft entry.
+
+```sh
+adb -s "$SERIAL" shell settings put secure show_ime_with_hard_keyboard 1
+adb -s "$SERIAL" shell am instrument -w -r -e testMutedMicrophone true \
+  -e liveVisualChat true -e class dev.androidfly.VisualLiveChatTest \
+  dev.androidfly.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+In the Android 17 emulator tests, the visual route focused the message field, read back the draft via the input connection and displayed a voice review. In separate runs, the fixture’s visible counter read **1** after confirmation and **0** after refusal. The keyboard and image recognition were real. The voice events and Realtime choices came from the local peer.
+
+In **0.3.20** (32), all four visual cases passed. The two replacement cases used a new speech event during the first review. Verify that the second review contains only the new wording. The fixture counter showed **1** with only the revised greeting after approval and **0** with the replacement still in the field after refusal. The engine tests also interrupt between the initial write and readback and while a provider is still choosing the next action.
+
+With **0.3.22** (34), the muted emulator opened a test list with no accessible rows. The scripted provider chose a blank part of the screen before selecting the third conversation. Verify that the blank tap produces `TAP_NO_VISIBLE_CHANGE`, that the next request still has the original spoken instruction, one new image, the tree and zero completed steps, and that the new point gets a separate review. The provider then selected the message field and drafted a greeting. The test declined the send. All three tests with ordinary Android chat controls also passed.
+
+A separate case starts in an open conversation and intentionally misses the message field. The first input leaves the keyboard hidden. The next WebRTC request has the same greeting goal, an image with the redacted field marked in `frame.masked_regions` and `no_visible_change` for the missed point. After a new review, a different point brings up the keyboard. The next request drops the obsolete feedback. The test checks the exact draft and refuses the send.
+
+The [point feedback tests](../engine/src/test/kotlin/dev/androidfly/engine/live/LivePointFeedbackTest.kt) exercise a blocked point that remains covered, a focus hold, stale approval, repeated proposals, and a point resolving to a native Delete button. The fixture keeps the screen and listener available without connecting to a paid service.
+
+### Automatic app choice
+
+Use a disposable Android 14 or later emulator with audio disabled, signed-out Chrome, Google Clock, both AndroidFly debug APKs, and microphone permission. Use the Chrome fixture and accessibility setup below. These tests drive **Live control** and **Start Live** in the real UI. The local HTTPS/WebRTC peer supplies scripted speech events and app choices. They exercise Android input and window capture without a paid provider or a real microphone.
+
+```sh
+adb -s "$SERIAL" shell am instrument -w -r -e testMutedMicrophone true \
+  -e liveAutomatic true \
+  -e class 'dev.androidfly.LiveAutomaticAppTest#unboundVoiceClarifiesThenChoosesChromeAndRedirectsToClock' \
+  dev.androidfly.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+Run one method at a time. Reload the local `/keyboard` page before each browser test.
+
+- `unboundVoiceClarifiesThenChoosesChromeAndRedirectsToClock` checks a blank start, clarification before any screen image, automatic Chrome selection, Harbor → Pear and a follow-up asking for alarms. One connection reaches Google Clock.
+- `unboundTypedStartupSelectsClockWithoutCountingTheOpen` types “Show my alarms.” The first launch takes no action step and the Alarms tab is verified.
+- `oneSpokenGoalFinishesInAnotherAppWithoutASecondVoiceTurn` uses one speech event for Harbor → Pear → Clock. It checks the two separate image-free app choices and the verified steps between them.
+
+On 17 December 2026, AndroidFly 0.3.14 passed all three scenarios on the Android 17 emulator. The [app protocol tests](../engine/src/test/kotlin/dev/androidfly/engine/live/LiveAppProtocolTest.kt) cover a 320-app directory, oversized fallback and malformed IDs. The [runner tests](../engine/src/test/kotlin/dev/androidfly/engine/live/LiveAutomaticAppTest.kt) exercise interruption, pause before selection, the manual override and stale results. These checks do not measure a production model’s recognition accuracy.
+
+On the Xiaomi 12 Pro running **0.3.14** with OpenAI Realtime, the first speech turn selected WeChat and Android verified its window at 13:31:12 Shanghai time. The speaker confirmed WeChat was the requested app. This run tested a named app. The emulator tests above cover inferring an app from its purpose.
+
+### Floating controls during review
+
+In the same Xiaomi run, a review reset the bar to the top after the user dragged it down. The user confirmed that it got in the way. AndroidFly held a covered gesture. At 13:33:31 it sent one gesture after the obstruction cleared, then asked for input because its effect was unverified. Two later provider turns returned no usable decision. Live closed at 13:36:18 with no remaining microphone operation.
+
+The [Live bar test](../app/src/androidTest/java/dev/androidfly/LiveBarTest.kt) uses the standalone Browser fixture from [Chrome with a second display](#chrome-with-a-second-display) on a muted Android 14 or later emulator. Rebuild and install the fixture first. This test needs only the primary display. Enable AndroidFly accessibility after the test starts using the same procedure as for the other opt-in tests.
+
+```sh
+adb -s "$SERIAL" shell am instrument -w -r -e testMutedMicrophone true \
+  -e liveBar true -e class dev.androidfly.LiveBarTest \
+  dev.androidfly.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+The test aims at a blue surface under the initial bar. It measures the real overlay during review and preview, waits longer than a step preview, checks that the underlying app received no input and activates **Allow** through the overlay. It then drags the bar and repeats the action. Each approval must cause exactly one tap. The local WebRTC peer only reports completion after it sees the verified step in the next request.
+
+On Android 17, **0.3.15** passed this check with two approvals, two taps and one connection. The first tap was at (540, 228). Both the expanded review and step preview cleared it. The second review and preview retained the dragged top position. The phone shows exact coordinates in the review, while a verified tap gets a region description such as “Tap near the top center” in the model’s history. This keeps the step visible without relaxing the filter on long numbers.
+
+The Xiaomi 12 Pro received **0.3.15** (27) at 13:46:02 Shanghai time on 17 December 2026. Its APK matched the signed ARM64 preview, with SHA-256 `a8d8a53f51f563d614aab1b2bbbcff6419df9303d620b05f8afbc92127141481`. The prior signing certificate matched, the 16 KiB alignment check passed and both AndroidFly and LiteSwipe accessibility stayed enabled.
+
+In the user-started OpenAI call on **0.3.15**, the first speech event at 13:54:08 led to a verified WeChat window at 13:54:16. The bar moved from y=137 to y=544. It stayed at the latter position across two pauses and resumes, including a return from another app, and a review from 13:55:07 to 13:55:10. AndroidFly verified a gesture at 13:55:11 and a Back action at 13:55:18. These checks use window metadata, overlay positions and session events. They establish that the screen changed, without determining the meaning of any private content.
+
+At 13:55:50 another review shifted the bar from y=1021 to y=1055. New speech interrupted the review at 13:55:53. The bar returned to y=1021 and the pending gesture was never dispatched. Live asked for clarification twice and logged shutdown at 13:56:24. After a brief USB disconnect, Android reported no active microphone operation, Live service, speech worker, video worker or floating bar.
+
+### Resume and app switching
+
+On 17 December 2026, the Xiaomi 12 Pro ran **0.3.12** with OpenAI Realtime. The same connection verified Chrome → WeChat at 11:38:10 and WeChat → Chrome at 11:38:56 Shanghai time. Live was waiting for an answer at 11:39:08 and paused at 11:39:11. Chrome then left the foreground. AndroidFly’s home screen opened twice and the session never returned to listening before it stopped at 11:40:06. That version did not record button taps, so the log cannot identify which Resume control the user touched.
+
+Two paths could leave Live paused. The home screen resumed the regular task runner. The floating button required a previous visibility check and a currently visible target. **0.3.13** routes both controls to the Live session, checks the selected window immediately and requests its return once if hidden. A failed return leaves the call muted and retryable. A pending effect stays attached to the same goal. See the [runner regressions](../engine/src/test/kotlin/dev/androidfly/engine/live/LiveAppSwitchTest.kt) and [Android tests](../app/src/androidTest/java/dev/androidfly/LiveAppSwitchTest.kt).
+
+Use a disposable API 34+ emulator with audio disabled, signed-out Chrome, Google Clock, both AndroidFly debug APKs and microphone permission. Start `node tools/chrome-live-fixture.mjs 8766` on the host and forward that unused port with `adb -s "$SERIAL" reverse --no-rebind tcp:8766 tcp:8766`. Open a fresh `http://127.0.0.1:8766/keyboard` in Chrome before each test. Bind AndroidFly accessibility after each instrumentation process starts, within 25 seconds. Both tests use local WebRTC with scripted speech events and decisions.
+
+```sh
+adb -s "$SERIAL" shell am instrument -w -r -e testMutedMicrophone true \
+  -e liveResume true -e interactiveResume true \
+  -e class dev.androidfly.LiveAppSwitchTest#dashboardAndFloatingResumeRestoreHiddenChrome \
+  dev.androidfly.test/androidx.test.runner.AndroidJUnitRunner
+
+adb -s "$SERIAL" shell am instrument -w -r -e testMutedMicrophone true \
+  -e liveAppSwitch true \
+  -e class dev.androidfly.LiveAppSwitchTest#voiceAndManualAppSwitchUseOneLiveCall \
+  dev.androidfly.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+- For the interactive Resume check, watch `adb -s "$SERIAL" logcat -s LiveResumeTest AndroidFlyLive`. Tap the AndroidFly home-screen **Resume** at `DASHBOARD_RESUME_READY`. After Harbor is selected and the launcher appears, tap the floating triangle at `FLOATING_RESUME_READY`. Each tap has a 90-second window. Expect `RESUME_VERIFIED`. Omit `-e interactiveResume true` to let AndroidFly’s accessibility service click the same two buttons. The test checks microphone state, ignores speech sent while paused, verifies Chrome at reactivation and accepts a fresh instruction after each return.
+- The switch check opens Clock from Chrome, uses the in-process picker to return to Chrome, then waits for fresh speech before choosing Harbor. Add `-e interactivePicker true` to tap **Apps**, search for Chrome and choose it by hand. The server should see a single WebRTC offer in each test.
+- Remove the test mapping with `adb -s "$SERIAL" reverse --remove tcp:8766` and stop the local server. Restore the emulator’s original accessibility and keyboard settings.
+
+For a phone test, use a page you are willing to share, tap **Start Live**, wait for **Listening**, tap **Pause** and press Home. Tap the floating **Resume**. Repeat with AndroidFly’s home-screen **Resume**. Confirm the selected app returns and accepts a new instruction without another connection. Tap **Stop** when finished. Live uses microphone audio and the selected app’s screen and may incur charges.
+
+Both Resume paths passed on the muted Android 17 emulator with direct touches and again with accessibility clicks. Each run selected Harbor once after the first return and switched to Clock after the second. The Xiaomi received **0.3.13** (25) in place at 11:49:55. Its installed APK matched the signed preview byte for byte. Installation left Live and the microphone off.
+
 ### Chrome with a second display
+
+On 17 December 2026 the **0.3.15** emulator fixture completed Harbor → Pear with the keyboard visible at both decisions and the result. In three runs with a tap on a secondary display, Android briefly hid the keyboard. Those runs completed both actions once but failed the continuous keyboard visibility assertion. The stress test with four taps on display 3 passed with an extra observation at the start, no duplicated selections and no interruption to the call. The test now waits for WebView to expose both initial choices after the app window opens.
 
 Use a USB-connected test phone that already has an active app on a virtual display. Record the virtual display ID and swipe count without stopping that app. In a terminal on the host, run `node tools/chrome-live-fixture.mjs 8765`. In a separate terminal, check `adb -s "$SERIAL" reverse --list` and use `adb -s "$SERIAL" reverse --no-rebind tcp:8765 tcp:8765` if the port is available. Use a different free port in both commands if needed.
 
 1. Open `http://127.0.0.1:8765/` in a new Chrome tab on the phone. Verify **Choose a place** and the server's **Page opened** event. This page needs no account. Only predefined test events are logged.
-2. Select **Live control → Chrome**, leave the instruction blank and check the provider. With permission to use the microphone, share Chrome and incur provider charges, tap **Start Live**. Wait for **Listening** and one virtual swipe.
-3. Ask Live to pick Orchard and then Lemon. The fruit buttons appear only after the place selection. Verify both events in order and **Result shown**. Stop Live and check that microphone capture ended.
+2. Open **Live control**, leave the instruction blank and check the provider. With permission to share microphone audio, available app names and Chrome’s screen and to incur provider charges, tap **Start Live**. Wait for **Listening** and one virtual swipe.
+3. Ask Live to pick Orchard and then Lemon in Chrome. The fruit buttons appear only after the place selection. Verify both events in order and **Result shown**. Stop Live and check that microphone capture ended.
 4. Compare the host timestamps (UTC) with the phone's AndroidFlyLive and LiteSwipeVirtual logs (phone local time). Look for **phone target verified**, the actual focus flags, the two verified steps and further swipes on the same virtual display. A successful WebRTC connection alone does not verify the actions.
 5. Stop the local server with Ctrl+C and remove only the mapping created for the test with `adb -s "$SERIAL" reverse --remove tcp:8765`.
 
 #### Keyboard and interference checks
 
-Use the same setup with `http://127.0.0.1:8765/keyboard`. For a local check, select Chrome, tap **Check app access**, then tap **Test field**. No text is needed. Look for **Ready · Keyboard and toolbar masked**. The 20-second check must finish without a provider call, microphone, image or app input from AndroidFly.
+Use the same setup with `http://127.0.0.1:8765/keyboard`. For a local check, tap **Check app access**, choose Chrome and tap **Test field**. No text is needed. Look for **Ready · Keyboard and toolbar masked**. The 20-second check must finish without a provider call, microphone, image or app input from AndroidFly.
 
-For the voice run, reload the local test page and leave the starting instruction blank. Wait for **Listening** before tapping **Test field**. Give one natural instruction to select Harbor followed by Pear. Avoid touching the screen while the request runs. Check whether Android keeps the keyboard visible at each action. If the other display dismisses it, leave the session running and verify the next step. Count any clarifications separately from single-utterance successes. Confirm the page result independently of the bar, then tap the red **Stop**.
+For the voice run, reload the local test page and leave the starting instruction blank. Wait for **Listening**, tap **Apps**, select Chrome and wait for it to reappear before tapping **Test field**. Give one natural instruction to select Harbor followed by Pear. Avoid touching the screen while the request runs. Check whether Android keeps the keyboard visible at each action. If the other display dismisses it, leave the session running and verify the next step. Count any clarifications separately from single-utterance successes. Confirm the page result independently of the bar, then tap the red **Stop**.
 
 Check for `focused=false, active=false, externalFocus=true, keyboard=true` in AndroidFlyLive and confirm the same phone app, keyboard and focused virtual app in Android's accessibility window metadata. The page records predefined focus, viewport and selection events. A viewport resize alone cannot establish that the keyboard was open. Compare the two page selections with Live's verified step count and check that LiteSwipe keeps the same display and advances its swipe count.
 
@@ -117,6 +252,30 @@ Restore the emulator accessibility and keyboard settings. Remove emulator slot 1
 Run [LiveMediaThreadsTest](../app/src/androidTest/java/dev/androidfly/live/LiveMediaThreadsTest.kt) on the muted emulator. It holds the video thread behind a latch. The speech thread must still deliver speech onset, handle an interruption and transcribe a new turn. Both workers must exit and the peer must close even when the owner scope is cancelled. The [transport tests](../engine/src/test/kotlin/dev/androidfly/engine/live/LiveRealtimeTest.kt) hold a visual request in a queue and reject the old image after speech starts.
 
 With the local keyboard fixture still running, repeat the keyboard instrumentation command above using `-e class dev.androidfly.live.AppFramesTest#slowVideoCaptureDoesNotBlockMainAndACancelledCaptureCanRecover`. This checks a delayed screenshot callback, cancellation and a new capture on the real window. The [native peer tests](../app/src/androidTest/java/dev/androidfly/rtc/LivePeerTest.kt) use the explicit speech looper and the default main looper. During Live, `adb -s "$SERIAL" shell 'ps -T -p $(pidof dev.androidfly) | grep -E "FlySpeech|FlyVideo"'` should show different thread IDs. Verify that both disappear after Stop.
+
+#### AndroidFly 0.3.11 recovery and browser navigation
+
+On 17 December at 10:42:38 Shanghai time, the Xiaomi started AndroidFly Live 0.3.10 for Chrome. The virtual display took focus at 10:42:54 and Chrome regained it at 10:43:03. At 10:43:06 AndroidFly stopped its own foreground service after 27.984 seconds. The app process and accessibility service survived. The home card reported that the last action could not be verified. The user had requested “open google.com”. The detailed log had already rotated, so the exact control Android accepted is unknown.
+
+The old runner treated four observations without a clear effect as a terminal failure. Chrome also lacked a direct website choice. Version 0.3.11 waits for late effects and keeps the same call open after an unverified step. It clears the uncertain instruction so noise and Resume cannot replay it. The user can speak a new instruction. New tests cover both the unchanged screen and a tab that finishes switching after 3.6 seconds.
+
+On the Xiaomi with **0.3.11**, the 11:17–11:24 OpenAI call stayed connected after an unverified tap at 11:18:19 with LiteSwipe on display 241. The user repeated the request and confirmed Google opened. The phone showed Google at 11:20:07. New speech interrupted verification, so this run establishes recovery after a repeated request. It does not establish first-attempt completion. Version **0.3.12** also checks Chrome’s native address control after keyboard reindexing and rechecks an interrupted navigation when the provider repeats the same website choice.
+
+Run these opt-in checks separately on a disposable, muted API 34+ emulator with both debug APKs, microphone permission and AndroidFly accessibility. Connect accessibility within 25 seconds of each test starting. The peer is local and supplies the speech events and model choices.
+
+1. Build and install the [test browser](#two-display-keyboard-regression-on-an-emulator). Run [LiveRecoveryTest](../app/src/androidTest/java/dev/androidfly/LiveRecoveryTest.kt) with `-e liveRecovery true`. It stages its own fixture. The first click increments a hidden counter. Expect `ASKING` with zero steps, no extra model images and no disconnect. The next instruction changes the display and exposes both counters. Both must be exactly one.
+2. In signed-out emulator Chrome, open a harmless page on a different host. Run [LiveChromeTest](../app/src/androidTest/java/dev/androidfly/LiveChromeTest.kt) with `-e liveChrome true`. This test visits the real Google website and requires internet access. It verifies the actual Chrome address, Google document, one verified action and one local WebRTC connection. The expected choices are `open_website` and `done`.
+
+```sh
+adb -s "$SERIAL" shell am instrument -w -r -e testMutedMicrophone true \
+  -e liveRecovery true -e class dev.androidfly.LiveRecoveryTest \
+  dev.androidfly.test/androidx.test.runner.AndroidJUnitRunner
+adb -s "$SERIAL" shell am instrument -w -r -e testMutedMicrophone true \
+  -e liveChrome true -e class dev.androidfly.LiveChromeTest \
+  dev.androidfly.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+For a physical run, select Chrome and the configured provider, then have the user tap **Start Live** and speak. A provider call can incur charges. A red **Stop** or the foreground notification ends the call. Check `adb -s "$SERIAL" shell dumpsys activity service dev.androidfly/.FlyService` for the current phase, step count, last Live input kind and most recent recovery category. These fields contain no instruction, address, image or audio. The input and recovery categories reset on the next Live call or process restart.
 
 #### AndroidFly 0.3.10 results
 
@@ -192,7 +351,7 @@ The same build passed **124** engine tests, **45** Android unit tests for each o
 ```sh
 ./gradlew -PofflineVoice -PvoiceSamples check :app:assembleRelease :app:lintRelease \
   :app:assembleDebug :app:assembleDebugAndroidTest :app:assemblePreview
-node --test broker/*.test.mjs
+node --test broker/*.test.mjs tools/*.test.mjs
 ```
 
 ## Build and host tests
@@ -203,7 +362,7 @@ Use JDK 17 or 21, Android SDK Platform 36, Build Tools 36.0.0 and Node.js 22 or 
 ./gradlew :engine:test :app:testDebugUnitTest :app:lintDebug \
   :app:assembleDebug :app:assembleDebugAndroidTest :app:assemblePreview
 ./gradlew check :app:assembleRelease :app:lintRelease
-node --test broker/*.test.mjs
+node --test broker/*.test.mjs tools/*.test.mjs
 ```
 
 The engine tests cover local grammar, target resolution, cancellation, task review, private data, model output, provider validation, HTTPS signaling and the Realtime session. The Android unit tests cover screen extraction and speech lifecycle. The Node.js helper tests use a stub upstream.

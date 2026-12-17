@@ -18,6 +18,19 @@ internal data class LiveWindowInfo(
 internal data class LiveWindowChoice(val id: Int, val externalFocus: Boolean)
 
 /**
+ * Called only on the unobstructed application selected by selectLiveWindow.
+ * On Xiaomi a virtual display can report focus at the same time as the phone.
+ * A wrapper can report invisible while its activity is active and focused. Keep
+ * the visibility requirement for the fallback where the phone lost focus.
+ * Each control still has to be independently visible and reacquired for input.
+ */
+internal fun LiveWindowInfo.acceptsRoot(
+    target: String, nodeWindowId: Int, nodePackage: String?, rootVisible: Boolean, externalFocus: Boolean,
+): Boolean =
+    displayId == 0 && kind == WindowKind.APP && nodeWindowId == id && nodePackage == target &&
+        (!externalFocus || rootVisible || (active && focused))
+
+/**
  * Choose a physical display's application window using metadata only. A second display
  * can take global focus while the phone remains visible, so report that separately.
  */

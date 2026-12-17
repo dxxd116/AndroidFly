@@ -16,11 +16,15 @@ for name in Browser Secondary; do
         package=dev.androidfly.keyboardfixture
         permission='<uses-permission android:name="android.permission.INTERNET"/>'
         soft_input=adjustResize
+        # Live launches the browser again after the test has staged its content.
+        # Reuse that activity even if the earlier launch came from an adb component intent.
+        launch_mode=singleTask
         cleartext=true
     else
         package=dev.androidfly.focusfixture
         permission=''
         soft_input=stateUnchanged
+        launch_mode=standard
         cleartext=false
     fi
     work=$(mktemp -d "$out/$name.XXXXXXXX")
@@ -31,7 +35,7 @@ for name in Browser Secondary; do
   $permission
   <application android:label="Test $name" android:allowBackup="false" android:usesCleartextTraffic="$cleartext"
       android:theme="@android:style/Theme.Material.Light.NoActionBar">
-    <activity android:name=".$name" android:windowSoftInputMode="$soft_input" android:exported="true">
+    <activity android:name=".$name" android:windowSoftInputMode="$soft_input" android:launchMode="$launch_mode" android:exported="true">
       <intent-filter>
         <action android:name="android.intent.action.MAIN"/>
         <category android:name="android.intent.category.LAUNCHER"/>

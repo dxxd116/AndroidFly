@@ -17,6 +17,7 @@ import dev.androidfly.rtc.AndroidRealtimePeer
 import dev.androidfly.voice.bundledTranscriber
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 
@@ -53,6 +54,7 @@ class FlyApp : Application() {
     val service = MutableStateFlow<FlyService?>(null)
     val preferences = MutableStateFlow(Preferences())
     val composing = MutableStateFlow(false)
+    internal val leaveForLive = MutableSharedFlow<Unit>()
     private var realtime by mutableStateOf(false)
     var useRealtime: Boolean
         get() = realtime

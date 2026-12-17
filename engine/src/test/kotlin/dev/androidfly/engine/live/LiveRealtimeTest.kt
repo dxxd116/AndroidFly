@@ -68,6 +68,86 @@ class LiveRealtimeTest {
     private val voice = """{"type":"message","role":"assistant","content":[{"type":"output_audio","transcript":"Done"}]}"""
     private val signal = Signaling { _, _ -> SignalResult.Answer("answer") }
 
+    @Test fun appChoiceSendsNamesBeforeImagesAndSharesTheSameConnectionWithScreenDecisions() = runTest {
+        val request = LiveAppRequest("Show my alarms", listOf(input.target), speechItemId = "alarm-audio")
+        for (profile in listOf(RealtimeProfile(), RealtimeProfile(Provider.CUSTOM, "https://example.org/rtc", "custom"))) {
+            val peer = Peer()
+            val model = LiveRealtime(this, profile, signal, peer, false)
+            model.connect {}
+            model.listen(true)
+            val result = async { model.chooseApp(request) }
+            runCurrent()
+            val menu = peer.request.toString()
+            assertTrue(menu.contains("choose_app"))
+            assertTrue(menu.contains(input.target.name))
+            assertFalse(menu.contains(input.target.packageName))
+            assertFalse(menu.contains("input_image"))
+            assertEquals(profile.provider == Provider.OPENAI, menu.contains("alarm-audio"))
+            val firstId = peer.id
+            peer.complete(firstId, "bad", tap)
+            runCurrent()
+            assertNotEquals(firstId, peer.id)
+            assertFalse(peer.request.toString().contains("input_image"))
+            peer.complete(peer.id, "selected", tap.replace("tap_e9", "app_1"))
+            assertEquals(LiveAppChoice.Open(input.target), result.await())
+            val action = async { model.decide(input) }
+            runCurrent()
+            assertTrue(peer.request.toString().contains("input_image"))
+            peer.complete(peer.id, "step", tap)
+            assertEquals(LiveDecision.Tap(9), action.await())
+            assertEquals(1, peer.sent.count { it["type"].asString == "session.update" })
+            assertTrue(peer.mic)
+            model.close()
+        }
+    }
+
+    @Test fun lateAppChoiceCannotResolveAReplacementRequestWithTheSameChoiceId() = runTest {
+        val peer = Peer()
+        val model = LiveRealtime(this, RealtimeProfile(), signal, peer, false)
+        model.connect { if (it == SpeechSignal.Started) model.interrupt() }
+        model.listen(true)
+        val old = async { model.chooseApp(LiveAppRequest("Show alarms", listOf(input.target))) }
+        runCurrent()
+        val stale = peer.id
+        peer.event("""{"type":"input_audio_buffer.speech_started","item_id":"next"}""")
+        runCurrent()
+        assertTrue(old.isCancelled)
+        val browser = AppInfo("Browser", "example.browser")
+        val new = async { model.chooseApp(LiveAppRequest("Go online", listOf(browser))) }
+        runCurrent()
+        val valid = tap.replace("tap_e9", "app_1")
+        peer.complete(stale, "old", valid)
+        runCurrent()
+        assertTrue(new.isActive)
+        peer.complete(peer.id, "new", valid)
+        assertEquals(LiveAppChoice.Open(browser), new.await())
+        model.close()
+    }
+
+    @Test fun siteMentionAndCurrentTreeUseOneScreenDecisionForEitherProvider() = runTest {
+        val chrome = AppInfo("Chrome", "com.android.chrome")
+        val request = LiveObservation(chrome, "Don't open google.com. Tap Clock.", input.frame,
+            input.screen.copy(packageName = chrome.packageName), emptyList(), speechItemId = "spoken-goal")
+        for (profile in listOf(RealtimeProfile(), RealtimeProfile(Provider.CUSTOM, "https://example.org/rtc", "custom"))) {
+            val peer = Peer()
+            val model = LiveRealtime(this, profile, signal, peer, false)
+            model.connect {}
+            val result = async { model.decide(request) }
+            runCurrent()
+            assertTrue(peer.request.toString().contains("open_website"))
+            val screen = peer.request.toString()
+            assertTrue(screen.contains("tap_e9"))
+            assertTrue(screen.contains("input_image"))
+            assertTrue(screen.contains("accessibility_tree"))
+            assertFalse(screen.contains("use_screen"))
+            assertEquals(profile.provider == Provider.OPENAI, screen.contains("spoken-goal"))
+            peer.complete(peer.id, "action", tap)
+            assertEquals(LiveDecision.Tap(9), result.await())
+            assertEquals(1, peer.sent.count { it["type"].asString == "response.create" })
+            model.close()
+        }
+    }
+
     @Test fun spokenActionReferencesTheCurrentAudioOnlyForTheOpenAiAdapter() = runTest {
         val spoken = LiveObservation(input.target, "Tap the clock", input.frame, input.screen,
             listOf("Previous step"), speechItemId = "spoken-item")
@@ -122,6 +202,44 @@ class LiveRealtimeTest {
         assertTrue(other.confirmStop("speech"))
         assertFalse(custom.sent.any { it["type"].asString == "response.create" })
         other.close()
+    }
+
+    @Test fun approvalChecksOnlyOneFreshAudioItemAndTimesOutWithoutConsent() = runTest {
+        val peer = Peer()
+        val model = LiveRealtime(this, RealtimeProfile(), signal, peer, true)
+        val events = mutableListOf<SpeechSignal>()
+        model.connect(events::add)
+        model.listen(true)
+        repeat(2) {
+            peer.event("""{"type":"input_audio_buffer.speech_started","item_id":"new_reply"}""")
+            peer.event("""{"type":"input_audio_buffer.committed","item_id":"new_reply"}""")
+            runCurrent()
+        }
+        assertEquals(listOf(SpeechSignal.Started, SpeechSignal.Committed("new_reply")), events)
+        val check = async { model.reviewReply("new_reply", "private transcript", true) }
+        runCurrent()
+        val request = peer.request
+        assertEquals("none", request["conversation"].asString)
+        val ref = request.getAsJsonArray("input").single().asJsonObject
+        assertEquals("new_reply", ref["id"].asString)
+        assertEquals("item_reference", ref["type"].asString)
+        assertFalse(request.has("tools"))
+        assertFalse(request.toString().contains("private transcript"))
+        assertTrue(request["instructions"].asString.contains("send the exact message"))
+        peer.complete(peer.id, "confirmation", transcript.replace("先去世界时钟，再点秒表。", "APPROVE"))
+        assertEquals(LiveReviewReply.APPROVE, check.await())
+        val ambiguous = async { model.reviewReply("partial", "maybe", false) }
+        runCurrent()
+        peer.complete(peer.id, "bad", transcript.replace("先去世界时钟，再点秒表。", "APPROVE or DECLINE"))
+        assertEquals(LiveReviewReply.UNCLEAR, ambiguous.await())
+        val pending = async { model.reviewReply("timeout", "send it", true) }
+        runCurrent()
+        peer.created(peer.id, "slow-check")
+        advanceTimeBy(8_001)
+        assertEquals(LiveReviewReply.UNCLEAR, pending.await())
+        assertEquals("response.cancel", peer.sent.last()["type"].asString)
+        assertTrue(peer.mic)
+        model.close()
     }
 
     @Test fun aQueuedVideoRequestCannotBlockSpeechOrSendItsFrameAfterInterruption() = runTest {
@@ -273,8 +391,25 @@ class LiveRealtimeTest {
         peer.complete(peer.id, "bad", "$tap,$tap")
         runCurrent()
         peer.complete(peer.id, "bad2", tap.replace("propose_action", "run_shell"))
-        assertTrue(action.await() is LiveFailure)
+        assertTrue((action.await() as LiveFailure).turnOnly)
         assertEquals(2, peer.sent.count { it["type"].asString == "response.create" })
+        model.close()
+    }
+
+    @Test fun aTimedOutResponseReleasesItsSlotAndDoesNotEndTheCall() = runTest {
+        val peer = Peer()
+        val model = LiveRealtime(this, RealtimeProfile(), signal, peer, false)
+        model.connect {}
+        model.listen(true)
+        val first = async { runCatching { model.transcribe("a") }.exceptionOrNull() }
+        advanceTimeBy(26_000)
+        assertTrue((first.await() as LiveFailure).turnOnly)
+        assertEquals(0, peer.closed)
+        assertTrue(peer.mic)
+        val next = async { model.transcribe("b") }
+        runCurrent()
+        peer.complete(peer.id, "next-id", transcript)
+        assertTrue(next.await().contains("秒表"))
         model.close()
     }
 

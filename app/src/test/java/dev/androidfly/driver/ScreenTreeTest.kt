@@ -25,11 +25,139 @@ class ScreenTreeTest {
         checked: Boolean? = null,
         value: String? = null,
         canSubmit: Boolean = false,
+        visible: Boolean = true,
+        widget: String? = null,
     ) = NodeRecord(
         id, parent, listOf(id), Box(id * 10, 0, id * 10 + 100, 100), labels,
-        visible = true, clickable, editable, focused, scrollable, password, enabled,
-        checked, selected = false, value, canSubmit, childCount = 0,
+        visible, clickable, editable, focused, scrollable, password, enabled,
+        checked, selected = false, value, canSubmit, childCount = 0, widget = widget,
     )
+
+    @Test fun retainedListRowsPreserveTheirNearestParentAndOriginalLabels() {
+        val root = node(0, scrollable = true, widget = "ListView")
+        val omittedContainer = node(1, parent = 0)
+        val first = node(2, parent = 1, clickable = true, widget = "LinearLayout").copy(path = listOf(4, 7, 2))
+        val second = node(5, parent = 0, clickable = true, widget = "LinearLayout")
+        val screen = projectScreen("app", 7, listOf(root, omittedContainer, first,
+            node(3, parent = 2, labels = listOf("First title"), widget = "TextView"),
+            node(4, parent = 2, labels = listOf("First preview"), widget = "TextView"),
+            second, node(6, parent = 5, labels = listOf("Second title"), widget = "TextView")))
+        val list = screen.elements.single { it.id == 0 }
+        val row1 = screen.elements.single { it.id == 2 }
+        val row2 = screen.elements.single { it.id == 5 }
+        assertNull(list.parentId)
+        assertEquals("ListView", list.widget)
+        assertEquals(list.id, row1.parentId)
+        assertEquals(list.id, row2.parentId)
+        assertEquals("LinearLayout", row1.widget)
+        assertEquals(listOf("First title", "First preview"), row1.labels)
+        assertEquals(listOf("Second title"), row2.labels)
+        assertEquals(listOf(4, 7, 2), first.path)
+        val retained = screen.elements.map { it.id }.toSet()
+        assertTrue(screen.elements.all { it.parentId == null || it.parentId in retained })
+    }
+
+    @Test fun invisibleAndOmittedAncestorsResolveToVisibleRetainedParent() {
+        val screen = projectScreen("app", 7, listOf(
+            node(0, scrollable = true, widget = "ListView"),
+            node(1, parent = 0, visible = false, widget = "FrameLayout"),
+            node(2, parent = 1, clickable = true, widget = "LinearLayout"),
+            node(3, parent = 2, widget = "FrameLayout"),
+            node(4, parent = 3, labels = listOf("Open"), clickable = true, widget = "Button"),
+            node(5, parent = 999, labels = listOf("Orphan"), clickable = true, widget = "Button"),
+        ))
+        assertEquals(listOf(0, 2, 4, 5), screen.elements.map { it.id })
+        assertEquals(0, screen.elements.single { it.id == 2 }.parentId)
+        assertEquals(2, screen.elements.single { it.id == 4 }.parentId)
+        assertNull(screen.elements.single { it.id == 5 }.parentId)
+        assertEquals("Button", screen.elements.single { it.id == 4 }.widget)
+    }
+
+    @Test fun noninteractiveContainersPreserveListRowGrouping() {
+        val screen = projectScreen("app", 7, listOf(
+            node(0, widget = "FrameLayout").copy(childCount = 1),
+            node(1, parent = 0, scrollable = true, widget = "ListView").copy(childCount = 2),
+            node(2, parent = 1, widget = "LinearLayout").copy(childCount = 2),
+            node(3, parent = 2, labels = listOf("First title"), widget = "TextView"),
+            node(4, parent = 2, labels = listOf("First preview"), widget = "TextView"),
+            node(5, parent = 1, widget = "LinearLayout").copy(childCount = 2),
+            node(6, parent = 5, labels = listOf("Second title"), widget = "TextView"),
+            node(7, parent = 5, labels = listOf("Second preview"), widget = "TextView"),
+        ))
+        assertEquals((0..7).toList(), screen.elements.map { it.id })
+        assertNull(screen.elements.single { it.id == 0 }.parentId)
+        assertEquals(0, screen.elements.single { it.id == 1 }.parentId)
+        assertEquals(1, screen.elements.single { it.id == 2 }.parentId)
+        assertEquals(2, screen.elements.single { it.id == 3 }.parentId)
+        assertEquals(2, screen.elements.single { it.id == 4 }.parentId)
+        assertEquals(1, screen.elements.single { it.id == 5 }.parentId)
+        assertEquals(5, screen.elements.single { it.id == 6 }.parentId)
+        assertEquals(5, screen.elements.single { it.id == 7 }.parentId)
+        assertTrue(screen.elements.none { it.clickable || it.editable })
+        assertEquals(listOf("First title"), screen.elements.single { it.id == 3 }.labels)
+        assertEquals(listOf("First preview"), screen.elements.single { it.id == 4 }.labels)
+    }
+
+    @Test fun emptyGroupingContainersDoNotCreateActionableScreenElements() {
+        val screen = projectScreen("app", 7, listOf(
+            node(0, widget = "FrameLayout").copy(childCount = 1),
+            node(1, parent = 0, widget = "LinearLayout").copy(childCount = 1),
+            node(2, parent = 1, widget = "TextView"),
+        ))
+        assertTrue(screen.elements.isEmpty())
+    }
+
+    @Test fun editableAndPasswordDescendantsNeverExposePrivateContent() {
+        val screen = projectScreen("app", 7, listOf(
+            node(0, widget = "FrameLayout").copy(childCount = 2),
+            node(1, parent = 0, labels = listOf("Merged private value"), clickable = true, widget = "LinearLayout")
+                .copy(childCount = 2),
+            node(2, parent = 1, labels = listOf("Search"), editable = true, value = "private value", widget = "EditText")
+                .copy(childCount = 2),
+            node(3, parent = 2, labels = listOf("private value"), widget = "TextView"),
+            node(4, parent = 2, labels = listOf("private child action"), clickable = true, widget = "Button"),
+            node(5, parent = 1, labels = listOf("secret"), editable = true, password = true, value = "secret", widget = "EditText")
+                .copy(childCount = 1),
+            node(6, parent = 5, labels = listOf("secret"), clickable = true, widget = "TextView"),
+            node(7, parent = 0, labels = listOf("Public"), clickable = true, widget = "Button"),
+        ))
+        assertTrue(screen.elements.none { it.id in setOf(3, 4, 6) })
+        assertTrue(screen.elements.flatMap { it.labels }.none { it.contains("private") || it.contains("secret") })
+        val field = screen.elements.single { it.id == 2 }
+        val password = screen.elements.single { it.id == 5 }
+        assertEquals(1, field.parentId)
+        assertEquals(1, password.parentId)
+        assertEquals("private value", field.value)
+        assertNull(password.value)
+        assertEquals(listOf("Public"), screen.elements.single { it.id == 7 }.labels)
+    }
+
+    @Test fun changedParentOrWidgetInvalidatesAReacquiredTarget() {
+        val screen = projectScreen("app", 7, listOf(
+            node(0, scrollable = true, widget = "ListView"),
+            node(1, parent = 0, labels = listOf("Open"), clickable = true, widget = "Button"),
+        ))
+        val target = screen.elements.single { it.id == 1 }
+        val moved = screen.copy(elements = screen.elements.map { if (it.id == 1) it.copy(parentId = null) else it })
+        val changedWidget = screen.copy(elements = screen.elements.map { if (it.id == 1) it.copy(widget = "TextView") else it })
+        assertTrue(isCurrentTarget(screen, screen, target))
+        assertFalse(isCurrentTarget(screen, moved, target))
+        assertFalse(isCurrentTarget(screen, changedWidget, target))
+    }
+
+    @Test fun frameworkWidgetNamesExcludePackagesAndCustomClasses() {
+        assertEquals("TextView", frameworkWidget("android.widget.TextView"))
+        assertEquals("EditText", frameworkWidget(StringBuilder("android.widget.EditText")))
+        assertEquals("ListView", frameworkWidget("android.widget.ListView"))
+        assertEquals("ViewGroup", frameworkWidget("android.view.ViewGroup"))
+        assertEquals("WebView", frameworkWidget("android.webkit.WebView"))
+        for (value in listOf(null, "", "TextView", "com.example.PrivateView",
+                "androidx.recyclerview.widget.RecyclerView", "com.example.android.widget.TextView",
+                "android.widget.CustomAppView", "android.widget.TextView\$Private", "android.view.Window",
+                "android.webkit.WebViewClient", "android.widget.TextView.extra", "android.widget.TextView\n")) {
+            assertNull(value, frameworkWidget(value))
+        }
+    }
 
     @Test fun selectedTabOwnsItsLabelEvenWhenTheSurroundingBarIsClickable() {
         val screen = projectScreen("app", 4, listOf(

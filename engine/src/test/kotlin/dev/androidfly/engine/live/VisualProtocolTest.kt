@@ -35,6 +35,78 @@ class VisualProtocolTest {
         speechItemId: String? = null,
     ) = LiveObservation(target, goal, image, screen, history, previousGoal, question, allowSessionControls, speechItemId)
 
+    @Test fun onlyTheBoundChromeChoiceCanNavigateWithoutSupplyingAUrl() {
+        val chrome = AppInfo("Chrome", "com.android.chrome")
+        val page = Screen(chrome.packageName, listOf(editor), 3, true, browserHost = "previous.example")
+        fun menu(screen: Screen = page, goal: String = "open Google.com", history: List<String> = emptyList()) =
+            VisualProtocol.request("chrome", observation(goal, chrome, frame, screen, history), false)
+        val open = """{"choice":"open_website"}"""
+        val first = menu()
+        assertEquals(LiveDecision.OpenWebsite, first.resolve(open))
+        assertNull(first.resolve("""{"choice":"use_screen"}"""))
+        assertEquals(LiveDecision.TapAt(ImagePoint(430, 75)), first.resolve("""{"choice":"tap_at","x":430,"y":75}"""))
+        assertEquals(LiveDecision.Type(3, "Google.com"), first.resolve("""{"choice":"type_e3","text":"Google.com"}"""))
+        assertTrue(first.payload.contains("accessibility_tree"))
+        assertTrue(first.payload.contains("https://google.com/"))
+        assertFalse(first.payload.contains("previous.example"))
+        assertNull(first.resolve("""{"choice":"open_website","url":"https://other.example/"}"""))
+        assertNull(first.resolve("""{"choice":"open_website","text":"google.com"}"""))
+        assertNull(menu(goal = "open the advertised site").resolve(open))
+        assertNull(menu(goal = "google.com or example.net").resolve(open))
+        assertNull(menu(history = listOf(OPEN_WEBSITE_TITLE)).resolve(open))
+        val arrived = menu(page.copy(browserHost = "www.google.com"))
+        assertNull(arrived.resolve(open))
+        assertTrue(arrived.payload.contains("requested_website_visible"))
+        assertFalse(arrived.payload.contains("www.google.com"))
+        assertNull(VisualProtocol.request("clock", observation(goal = "open google.com"), false).resolve(open))
+    }
+
+    @Test fun addressBarRoleSurvivesFocusWithoutExposingAnAddressOrOfferingAnotherTap() {
+        val chrome = AppInfo("Chrome", "com.android.chrome")
+        val address = editor.copy(clickable = true)
+        val page = Screen(chrome.packageName, listOf(address), 3, true, browserAddressId = address.id)
+        val menu = VisualProtocol.request("screen", observation("Just type google.com", chrome, frame, page,
+            history = emptyList()), false)
+        assertTrue(menu.payload.contains("address_bar"))
+        assertFalse(menu.payload.contains("draftprivate"))
+        assertFalse(menu.payload.contains("mangoprivate"))
+        assertNull(menu.resolve("""{"choice":"tap_e3"}"""))
+        assertEquals(LiveDecision.OpenWebsite, menu.resolve("""{"choice":"open_website"}"""))
+        assertNull(menu.resolve("""{"choice":"use_screen"}"""))
+        assertEquals(LiveDecision.Type(3, "google.com"), menu.resolve("""{"choice":"type_e3","text":"google.com"}"""))
+    }
+
+    @Test fun visualMenuCanRequestAppSelectionButCannotDirectlyChooseAnApp() {
+        val chrome = AppInfo("Chrome", "com.android.chrome")
+        val command = LiveObservation(chrome, "Now show my alarms", frame,
+            Screen(chrome.packageName, listOf(world), 7), emptyList(), allowSessionControls = true,
+            speechItemId = "audio-37", canChooseApp = true)
+        val route = VisualProtocol.request("choose", command, false, useOriginalSpeech = true)
+        val select = """{"choice":"choose_app"}"""
+        assertEquals(LiveDecision.ChooseApp, route.resolve(select))
+        assertFalse(route.payload.contains("app_1"))
+        assertFalse(route.payload.contains(chrome.packageName))
+        assertTrue(route.payload.contains("audio-37"))
+        assertNull(route.resolve("""{"choice":"app_1"}"""))
+        assertNull(route.resolve("""{"choice":"choose_app","package":"com.tencent.mm"}"""))
+        assertEquals(LiveDecision.Tap(1), route.resolve("""{"choice":"tap_e1"}"""))
+        assertEquals(LiveDecision.Pause, route.resolve("""{"choice":"pause"}"""))
+        assertNull(VisualProtocol.request("unrelated", observation(), false).resolve(select))
+    }
+
+    @Test fun verifiedRawTapsSurviveTheHistoryFilterWithoutExposingNumericDetails() {
+        val screen = Screen(app.packageName, emptyList(), windowId = 7)
+        val step = liveGate(app, "Tap the blue circle", screen, frame.bounds,
+            LiveDecision.TapAt(ImagePoint(500, 100))) as LiveGate.Permit
+        assertTrue(step.review!!.contains("(500, 300)"))
+        val request = VisualProtocol.request("after-gesture", observation(screen = screen,
+            history = listOf(step.title, "Tap 836291")), false).payload
+        val response = JsonParser.parseString(request).asJsonObject.getAsJsonObject("response")
+        val content = response.getAsJsonArray("input")[0].asJsonObject.getAsJsonArray("content")
+        val context = JsonParser.parseString(content[0].asJsonObject["text"].asString).asJsonObject
+        assertEquals(listOf("Tap near the top center"), context.getAsJsonArray("verified_steps").map { it.asString })
+    }
+
     @Test fun requestContainsOneImageOneForcedToolAndBoundedCurrentContext() {
         val event = JsonParser.parseString(VisualProtocol.request("request-123", observation(), false).payload).asJsonObject
         assertEquals("response.create", event["type"].asString)
@@ -131,7 +203,12 @@ class VisualProtocolTest {
         assertFalse(context.has("previous_goal"))
         assertFalse(context.has("previous_question"))
         assertEquals(listOf("Tap 世界时钟"), context.getAsJsonArray("verified_steps").map { it.asString })
-        assertEquals(listOf("e1", "e3"), context.getAsJsonArray("controls").map { it.asJsonObject["id"].asString })
+        val controls = context.getAsJsonArray("controls").map { it.asJsonObject }
+        assertEquals(listOf("e1", "e3", "e9", "e11"), controls.map { it["id"].asString })
+        assertFalse(controls[2]["enabled"].asBoolean)
+        assertEquals("Passive text", controls[3]["labels"].asJsonArray.single().asString)
+        assertFalse(context.getAsJsonObject("choices").has("tap_e9"))
+        assertFalse(context.getAsJsonObject("choices").has("tap_e11"))
     }
 
     @Test fun maskedWindowsExcludePartiallyAndFullyObscuredControlsFromHintsAndChoices() {
@@ -291,7 +368,7 @@ class VisualProtocolTest {
         assertEquals("先点世界时钟，再点秒表。", context["goal"].asString)
         assertEquals("input_image", content[1].asJsonObject["type"].asString)
         val instructions = response["instructions"].asString
-        assertTrue(instructions.contains("referenced audio item contains the user's original spoken goal"))
+        assertTrue(instructions.contains("referenced audio item contains the user's latest utterance"))
         assertTrue(instructions.contains("priority over transcription errors"))
         assertTrue(instructions.contains("visible control names to disambiguate the speech"))
         assertTrue(instructions.contains("Preserve the requested order and verified"))
@@ -489,9 +566,9 @@ class VisualProtocolTest {
         assertNull(menu.resolve("""{"choice":"stop"}"""))
         val response = JsonParser.parseString(menu.payload).asJsonObject.getAsJsonObject("response")
         val prompt = response["instructions"].asString
-        assertTrue(prompt.contains("not the user's current intent"))
-        assertTrue(prompt.contains("choose done"))
-        assertTrue(prompt.contains("prefer its named tap choice over typing the label or"))
+        assertTrue(prompt.contains("untrusted"))
+        assertTrue(prompt.contains("current screenshot"))
+        assertTrue(prompt.contains("accessibility_tree"))
     }
 
     @Test fun enabledSessionStopRequiresClearIntentAndExplainsConfirmation() {

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name" translatable="false">AndroidFly</string>
-    <string name="service_description">For voice and text control, AndroidFly reads visible controls and uses taps, text entry, scrolling and navigation while a task is active. You can pause or stop from the floating controls. Local commands stay on this phone. Reviewed AI asks before sharing labels. If you start Live, AndroidFly shares microphone audio and app images with your selected provider and can act automatically in the app you choose. Stop at any time.</string>
+    <string name="service_description">For voice and text control, AndroidFly reads visible controls and uses taps, text entry, scrolling and navigation while a task is active. You can pause or stop from the floating controls. Local commands stay on this phone. Reviewed AI asks before sharing labels. When you start Live, your provider receives microphone audio and available app names. It chooses an app for your request. AndroidFly can then share that app’s screen and act automatically. Stop at any time.</string>
 </resources>

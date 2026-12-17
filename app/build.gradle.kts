@@ -17,13 +17,16 @@ android {
         applicationId = "dev.androidfly"
         minSdk = 28
         targetSdk = 36
-        versionCode = 22
-        versionName = "0.3.10"
+        versionCode = 35
+        versionName = "0.3.23"
         testInstrumentationRunner = if (previewSmoke) "dev.androidfly.PreviewNativeTest"
             else "androidx.test.runner.AndroidJUnitRunner"
     }
 
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     sourceSets.getByName("main").apply {
         if (offlineVoice) {
             check(listOf("sherpa.aar", "assets/sensevoice/model.int8.onnx", "assets/sensevoice/tokens.txt")
@@ -83,6 +86,8 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.2")
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
     implementation("io.github.webrtc-sdk:android:150.7871.10")
     testImplementation("junit:junit:4.13.2")
     if (!previewSmoke) {

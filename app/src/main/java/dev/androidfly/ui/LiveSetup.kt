@@ -20,10 +20,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.Button
@@ -32,7 +31,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -58,9 +56,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import dev.androidfly.engine.AppInfo
 import dev.androidfly.engine.MAX_INSTRUCTION_LENGTH
-import java.util.Locale
+import dev.androidfly.engine.live.matchesLiveAppSearch
 
-/** Review the selected destination and app before a live session starts. */
+/** Review the provider and sharing before a live session starts. */
 @Composable
 internal fun LiveSetup(
     apps: List<AppInfo>,
@@ -72,18 +70,16 @@ internal fun LiveSetup(
     onBack: () -> Unit,
     onProvider: () -> Unit,
     onCheckAccess: ((AppInfo) -> Unit)? = null,
-    onStart: (AppInfo, String, Boolean) -> Unit,
+    onStart: (String, Boolean) -> Unit,
 ) {
-    var packageName by rememberSaveable { mutableStateOf<String?>(null) }
     var instruction by remember(initialInstruction) { mutableStateOf(initialInstruction.take(MAX_INSTRUCTION_LENGTH)) }
     var spokenFeedback by rememberSaveable { mutableStateOf(true) }
-    var choosingApp by rememberSaveable { mutableStateOf(false) }
-    val selected = apps.firstOrNull { it.packageName == packageName }
+    var checkingApp by rememberSaveable { mutableStateOf(false) }
 
-    if (choosingApp) {
-        LiveAppPicker(apps, packageName, { choosingApp = false }) {
-            packageName = it.packageName
-            choosingApp = false
+    if (checkingApp) {
+        LiveAppPicker(apps, null, { checkingApp = false }) {
+            checkingApp = false
+            onCheckAccess?.invoke(it)
         }
     }
 
@@ -101,9 +97,9 @@ internal fun LiveSetup(
         ) {
             Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = MaterialTheme.shapes.large) {
                 Column(Modifier.fillMaxWidth().padding(17.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                    Text("Watch, listen and act", color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    Text("Describe what you need", color = MaterialTheme.colorScheme.onPrimaryContainer,
                         fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                    Text("Give one instruction and AndroidFly will work through the steps in your chosen app.",
+                    Text("Your Realtime model chooses the app. You can also name one or tap Apps during Live.",
                         color = MaterialTheme.colorScheme.onPrimaryContainer, fontSize = 14.sp, lineHeight = 20.sp)
                 }
             }
@@ -120,28 +116,6 @@ internal fun LiveSetup(
                 }
             }
 
-            Section("App to control") {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Choose one app for this session.", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    OutlinedButton(onClick = { choosingApp = true }, enabled = !busy,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("choose-live-app")) {
-                        Icon(Icons.Rounded.PhoneAndroid, null, Modifier.size(20.dp))
-                        Column(Modifier.weight(1f).padding(start = 10.dp, end = 6.dp)) {
-                            Text(selected?.name ?: "Choose an app", maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            if (selected != null) Text(selected.packageName, fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        }
-                        Icon(Icons.Rounded.ArrowDropDown, null)
-                    }
-                    if (selected != null && onCheckAccess != null) {
-                        TextButton(onClick = { onCheckAccess(selected) }, enabled = !busy,
-                            modifier = Modifier.testTag("check-app-access")) { Text("Check app access") }
-                        Text("Opens the selected app locally for 20 seconds. No microphone or screen sharing.",
-                            fontSize = 13.sp, lineHeight = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            }
-
             Section("Starting instruction") {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Optional. Leave this blank to speak after Live starts.", fontSize = 14.sp,
@@ -151,7 +125,7 @@ internal fun LiveSetup(
                         onValueChange = { if (it.length <= MAX_INSTRUCTION_LENGTH) instruction = it },
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth().testTag("live-instruction"),
-                        placeholder = { Text("What would you like to do?") },
+                        placeholder = { Text("Show me my alarms") },
                         minLines = 2,
                         maxLines = 4,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
@@ -178,9 +152,13 @@ internal fun LiveSetup(
                 Column(Modifier.fillMaxWidth().padding(17.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Before you start", fontWeight = FontWeight.SemiBold)
                     LiveSetupNote(Icons.Rounded.Mic,
-                    "Your microphone streams audio to the provider while Live runs. Images of the chosen app are sent as AndroidFly works. Usage charges may apply.")
+                        "Live keeps streaming microphone audio to the provider between requests. " +
+                            "Tap Pause to mute or Stop to end Live.")
+                    LiveSetupNote(Icons.Rounded.Apps,
+                        "Available app names are sent to the provider so it can choose apps. " +
+                            "The provider sees the selected app’s screenshots and filtered accessibility tree. Usage charges may apply.")
                     LiveSetupNote(Icons.Rounded.TouchApp,
-                        "Routine navigation is automatic. Sensitive actions need your review. Speak to pause or redirect, or tap Stop in the floating controls.")
+                        "Navigation is automatic. Review the chat and draft before saying “Send it”. You can pause or redirect by voice.")
                     if (Build.VERSION.SDK_INT < 34) {
                         Text("Android will ask to capture the display. AndroidFly crops to the app, but brief pop-ups can still appear in shared images.",
                             fontSize = 13.sp, lineHeight = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -192,8 +170,8 @@ internal fun LiveSetup(
                 modifier = Modifier.testTag("live-error"))
 
             Button(
-                onClick = { selected?.let { onStart(it, instruction.trim(), spokenFeedback) } },
-                enabled = selected != null && !busy,
+                onClick = { onStart(instruction.trim(), spokenFeedback) },
+                enabled = !busy,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("start-live"),
             ) {
                 if (busy) {
@@ -201,6 +179,15 @@ internal fun LiveSetup(
                     Spacer(Modifier.size(10.dp))
                 }
                 Text(if (busy) "Starting…" else "Start Live", fontWeight = FontWeight.SemiBold)
+            }
+
+            if (onCheckAccess != null) {
+                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                    TextButton(onClick = { checkingApp = true }, enabled = !busy && apps.isNotEmpty(),
+                        modifier = Modifier.testTag("check-app-access")) { Text("Check app access") }
+                    Text("Optional 20-second local check. No microphone or screen sharing.",
+                        fontSize = 13.sp, lineHeight = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
     }
@@ -215,24 +202,29 @@ private fun LiveSetupNote(icon: androidx.compose.ui.graphics.vector.ImageVector,
 }
 
 @Composable
-private fun LiveAppPicker(apps: List<AppInfo>, selectedPackage: String?, dismiss: () -> Unit, select: (AppInfo) -> Unit) {
+internal fun LiveAppPicker(
+    apps: List<AppInfo>, selectedPackage: String?, dismiss: () -> Unit,
+    switching: Boolean = false, select: (AppInfo) -> Unit,
+) {
     var search by remember { mutableStateOf("") }
     val matches = remember(apps, search) {
-        apps.distinctBy { it.packageName }
-            .filter { it.name.contains(search, ignoreCase = true) || it.packageName.contains(search, ignoreCase = true) }
-            .sortedWith(compareBy<AppInfo> {
-                !(it.name.equals("Clock", ignoreCase = true) || it.name == "时钟" ||
-                    it.packageName == "com.android.deskclock" || it.packageName == "com.google.android.deskclock")
-            }.thenBy { it.name.lowercase(Locale.ROOT) }.thenBy { it.packageName })
+        apps.filter { matchesLiveAppSearch(it, search) }
     }
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxWidth().padding(horizontal = 20.dp).heightIn(max = 560.dp),
             shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface) {
-            Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Choose an app", Modifier.weight(1f), fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                    Text(if (switching) "Switch app" else "Choose an app", Modifier.weight(1f),
+                        fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
                     IconButton(onClick = dismiss) { Icon(Icons.Rounded.Close, "Close app picker") }
                 }
+                if (switching) Text(
+                    "Microphone is muted. Choosing an app resumes Live and shares its screen while working. " +
+                        "Cancel leaves Live paused.",
+                    fontSize = 13.sp, lineHeight = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 OutlinedTextField(value = search, onValueChange = { search = it },
                     modifier = Modifier.fillMaxWidth().testTag("live-app-search"), singleLine = true,
                     label = { Text("Search apps") }, leadingIcon = { Icon(Icons.Rounded.Search, null) },
@@ -257,6 +249,7 @@ private fun LiveAppPicker(apps: List<AppInfo>, selectedPackage: String?, dismiss
                         }
                     }
                 }
+                if (switching) TextButton(onClick = dismiss, modifier = Modifier.align(Alignment.End)) { Text("Cancel") }
             }
         }
     }

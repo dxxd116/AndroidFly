@@ -20,6 +20,33 @@ class LivePolicyTest {
     private fun gate(decision: LiveDecision, screen: Screen = this.screen, goal: String = this.goal, bounds: Box = this.bounds) =
         liveGate(target, goal, screen, bounds, decision)
 
+    @Test fun chromeNavigationIsBoundToOneRequestedHostAndNeverAControlLabel() {
+        val chrome = AppInfo("Chrome", "com.android.chrome")
+        val page = Screen(chrome.packageName, listOf(world.copy(labels = listOf("Open other.example"))), 12)
+        fun decide(goal: String) = liveGate(chrome, goal, page, bounds, LiveDecision.OpenWebsite)
+        for (request in listOf("Open google.com.", "打开Google.com。", "Can we visit https://GOOGLE.com/?",
+                "Go to Google dot com", "Take me to google.com, then look at the page")) {
+            val step = (decide(request) as LiveGate.Permit).operation as LiveOperation.OpenWebsite
+            assertEquals(request, "google.com", step.host)
+            assertTrue(step.matches(page.copy(browserHost = "www.google.com")))
+            assertTrue(step.matches(page.copy(browserHost = "google.com")))
+            assertFalse(step.matches(page.copy(browserHost = "google.com.other.example")))
+            assertFalse(step.matches(page.copy(browserHost = "other.example")))
+            assertFalse(step.matches(page))
+        }
+        for (request in listOf("Open the site on this page", "Open https://name@example.org",
+                "go to user@example.org", "example.org or other.site", "https://one.test/docs",
+                "https://one.test?redirect=bad.test", "https://one.test#other", "https://a.test:1234",
+                "http://a.test", "javascript:alert(example.org)", "https://example.org@evil.test",
+                "file://example.org", "example.org/../", "127.0.0.1", "bad-.test", "good..test",
+                "x".repeat(64) + ".test")) {
+            assertTrue(request, decide(request) is LiveGate.Block)
+        }
+        assertTrue(gate(LiveDecision.OpenWebsite, goal = "Open google.com") is LiveGate.Block)
+        assertEquals(LiveGate.Stale, liveGate(chrome, "google.com", page.copy(browserHost = "google.com"),
+            bounds, LiveDecision.OpenWebsite))
+    }
+
     @Test fun blocksOtherAppsSystemWindowsAndCredentialFieldsBeforeFrameSharing() {
         assertNotNull(liveScreenBlock(target, screen.copy(packageName = "other.app")))
         assertNotNull(liveScreenBlock(target, screen.copy(windowId = -1)))

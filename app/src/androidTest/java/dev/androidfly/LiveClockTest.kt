@@ -10,7 +10,6 @@ import dev.androidfly.engine.Phase
 import dev.androidfly.engine.TaskState
 import dev.androidfly.engine.realtime.Provider
 import dev.androidfly.engine.realtime.RealtimeProfile
-import dev.androidfly.live.LiveLaunch
 import dev.androidfly.rtc.LocalRealtimeServer
 import dev.androidfly.rtc.Loopback
 import java.util.concurrent.CopyOnWriteArrayList
@@ -59,7 +58,7 @@ class LiveClockTest {
                     withContext(Dispatchers.Main) {
                         access.clear()
                         val selected = access.driver.installedApps().single { it.packageName == clock }
-                        assertNull(access.startLive(LiveLaunch(selected, "", false, profile)))
+                        access.startLiveWithPicker(selected, profile)
                     }
                     suspend fun awaitState(check: (TaskState) -> Boolean): TaskState {
                         val got = withTimeoutOrNull(35_000) {
@@ -189,6 +188,7 @@ class LiveClockTest {
         val records = CopyOnWriteArrayList<Proposed>()
 
         fun plan(context: JSONObject): String {
+            if (context.optString("mode") == "choose_app") return """{"choice":"use_screen"}"""
             val goal = context.getString("goal")
             val steps = when (goal) {
                 WORLD_FIRST -> listOf("World Clock", "Stopwatch")

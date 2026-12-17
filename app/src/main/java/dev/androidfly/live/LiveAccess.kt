@@ -30,7 +30,7 @@ internal fun FlyService.readLiveScreen(driver: AndroidDriver, target: AppInfo): 
     return screen
 }
 
-/** No model, microphone, screenshots or actions inside the chosen app. */
+/** No provider, microphone or actions inside the chosen app. */
 internal suspend fun FlyService.checkLiveAccess(target: AppInfo, publish: (TaskState) -> Unit) {
     val scoped = driver.forLive(target)
     val windows = requireNotNull(scoped.liveWindows)
@@ -43,15 +43,19 @@ internal suspend fun FlyService.checkLiveAccess(target: AppInfo, publish: (TaskS
         return
     }
     var last = ""
+    var lastControls = ""
     withTimeoutOrNull(20_000) {
         fly.composing.first { !it }
         delay(350)
         while (unlocked() && !fly.composing.value) {
             val screen = readLiveScreen(scoped, target)
+            val restriction = screen?.let { liveScreenRestriction(target, it) }
             val status = when {
                 screen == null && windows.muteWhileWaiting -> "Waiting for a clear screen"
                 screen == null -> "Waiting for app access"
-                liveScreenRestriction(target, screen) != null -> "Private screen"
+                restriction != null -> "Private screen"
+                screen.elements.none { it.clickable || it.editable || it.labels.isNotEmpty() } ->
+                    "Window visible · No controls exposed"
                 windows.accessoryMasked -> "Ready · Keyboard and toolbar masked"
                 screen.keyboardVisible -> "Ready · Keyboard masked"
                 else -> "Ready"
@@ -60,6 +64,16 @@ internal suspend fun FlyService.checkLiveAccess(target: AppInfo, publish: (TaskS
                 show(status)
                 Log.i("AndroidFlyLive", "Local check: $status")
                 last = status
+            }
+            if (screen != null && restriction == null) {
+                // A window can be available for screenshots but expose no usable
+                // controls. Report the distinction without retaining any content.
+                val controls = "labels=${screen.elements.any { it.labels.isNotEmpty() }}, " +
+                    "buttons=${screen.elements.any { it.clickable }}, editor=${screen.elements.any { it.editable }}"
+                if (lastControls != controls) {
+                    Log.i("AndroidFlyLive", "Local controls: $controls")
+                    lastControls = controls
+                }
             }
             delay(450)
         }
